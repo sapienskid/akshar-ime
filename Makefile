@@ -23,8 +23,8 @@ DATA_DIR           := $(PREFIX)/share/akshar-ime
 SUDO        := $(if $(filter 0,$(shell id -u)),,sudo)
 RUN_AS_USER := $(if $(and $(filter 0,$(shell id -u)),$(SUDO_USER)),sudo -u $(SUDO_USER),)
 
-# Trigram pruning threshold for fitting size budget (25MB desktop budget)
-DESKTOP_TRIGRAM_THRESHOLD ?= 3e-2
+# Trigram pruning threshold for fitting size budget (12-15MB container budget; E2 showed 1e-4 preserves 99.7% trigrams)
+DESKTOP_TRIGRAM_THRESHOLD ?= 1e-4
 
 .PHONY: all release debug test check check-native check-wasm \
         install uninstall reinstall restart-ibus \
@@ -143,7 +143,7 @@ promote:  ## Prune model to fit 25MB container budget.
 	@mv data/akshar.model.tmp data/akshar.model
 	@ls -lh data/akshar.model
 
-model: calibrate promote  ## Calibrate and prune trained model in data/akshar.model.
+model: promote calibrate  ## Prune trained LM within budget, then calibrate blend weights on validation set.
 
 # --- Evaluation ---
 

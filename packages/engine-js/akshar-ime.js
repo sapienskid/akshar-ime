@@ -355,11 +355,13 @@ export const AksharIME = {
       setTimeout(() => hide(), 180);
     };
 
-    el.addEventListener('input', onInput);
-    el.addEventListener('keyup', (e) => {
+    const onKeyUp = (e) => {
       // also catch typing that doesn't fire input (IME edge)
       if (e.key.length === 1 && /[a-zA-Z]/.test(e.key)) onInput();
-    });
+    };
+
+    el.addEventListener('input', onInput);
+    el.addEventListener('keyup', onKeyUp);
     el.addEventListener('keydown', onKeyDown);
     el.addEventListener('blur', onBlur);
     el.addEventListener('click', onInput);
@@ -367,6 +369,7 @@ export const AksharIME = {
     // expose destroy
     const destroy = () => {
       el.removeEventListener('input', onInput);
+      el.removeEventListener('keyup', onKeyUp);
       el.removeEventListener('keydown', onKeyDown);
       el.removeEventListener('blur', onBlur);
       el.removeEventListener('click', onInput);

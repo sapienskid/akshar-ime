@@ -1,16 +1,20 @@
 // File: src/core/reranker.rs
 //
-// Production Discriminative Reranker: 29 dense shape/frequency/morphology
-// features and a 2^20-slot sparse lexicalized hash table.
+// Production Discriminative Reranker: 45 dense shape/alignment/frequency/
+// provenance features and a 2^20-slot bounded-cardinality sparse hash table.
 //
 // Accuracy: docs/MANUAL.md §2.3 and docs/experiments/.
 //
-// Features:
-//   0 emit  1 lm  2 akshara_count  3 decoder_rank  4 heuristic  5 heuristic_rank
-//   6 log1p(freq)  7 freq_rank_pct  8 in_vocab  9 len(dev)  10 matra_total
-//   11..20 matra profile (10)  21 nasals  22 visarga  23 halants
-//   24 vowel_initial  25 ends_matra  26 ends_nasal_visarga  27 len(roman)
-//   28 morph_effective_log_freq
+// Dense features (0..45):
+//   0 emit/len_roman   1 lm   2 akshara_count   3 log1p(decoder_rank)
+//   4 heuristic        5 log1p(heur_rank)  6 log1p(freq)   7 akshara_per_roman
+//   8 in_vocab         9 len(dev)   10 matra_total   11..20 matra profile (10)
+//   21 nasals   22 visarga   23 halants   24 vowel_initial   25 ends_matra
+//   26 ends_nasal_visarga   27 len(roman)   28 morph_effective_log_freq
+//   29 kappa_edit_norm   30 emit_margin   31 lm_margin   32 heur_margin
+//   33 lm/aksharas   34 kappa_exact   35 colloquial_exact   36 in_core_vocab
+//   37 matra_fidelity   38 vowel_length_match   39 english_ortho_x_eng
+//   40..44 source flags (decoder, phon_exact, phon_fuzzy, morph, english)
 //
 // Sparse features (hashed into 2^20 table):
 //   1. Length delta bucket
@@ -20,18 +24,21 @@
 //   5. (morph_suffix x roman_tail)
 //   6. (final_matra x final_roman)
 //   7. (penultimate_consonant x final_matra)
+//  11. (exact_kappa x final_char)
 
 use crate::core::akshara;
-use crate::core::decoder::DecodedCandidate;
+use crate::core::decoder::{
+    DecodedCandidate, SRC_DECODER, SRC_ENGLISH, SRC_MORPH, SRC_PHON_EXACT, SRC_PHON_FUZZY,
+};
 pub use crate::core::reranker_weights::{DENSE_DIM, HASH_SIZE};
 use crate::core::reranker_weights::{GAMMA, LM_W, VOCAB_W};
 use std::collections::HashMap;
 
 /// How many candidates get full dense+sparse feature extraction.
 ///
-/// The remainder keep their heuristic ordering below the scored block.  50 (the
-/// decode depth) disables the cascade.
-const DEFAULT_RERANK_FULL_DEPTH: usize = 24;
+/// Scoring up to 96 candidates keeps unified multi-source lists (decoder + phonetic
+/// index + morph + English G2P) completely free of cascade cutoff skew.
+const DEFAULT_RERANK_FULL_DEPTH: usize = 64;
 
 #[cfg(target_arch = "wasm32")]
 fn rerank_full_depth() -> usize {
@@ -40,11 +47,14 @@ fn rerank_full_depth() -> usize {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn rerank_full_depth() -> usize {
-    std::env::var("AKSHAR_RERANK_DEPTH")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| v > 0 && v <= 512)
-        .unwrap_or(DEFAULT_RERANK_FULL_DEPTH)
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("AKSHAR_RERANK_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0 && v <= 512)
+            .unwrap_or(DEFAULT_RERANK_FULL_DEPTH)
+    })
 }
 
 pub const MATRAS: [char; 10] = [
@@ -182,9 +192,15 @@ pub fn morph_effective_log_freq(dev: &str, counts: &dyn WordCounts) -> f64 {
         return (1.0 + f).ln();
     }
     if let Some(suf) = get_morph_suffix(dev) {
-        let stem_f = counts.count(&dev[..dev.len() - suf.len()]);
-        if stem_f >= 5.0 {
-            return (stem_f.ln() + 3.5).max(0.0);
+        let stem = &dev[..dev.len() - suf.len()];
+        let mut best_f = counts.count(stem);
+        if matches!(suf, "को" | "का" | "की" | "र") {
+            if let Some(bare) = stem.strip_suffix('\u{0947}') {
+                best_f = best_f.max(counts.count(bare));
+            }
+        }
+        if best_f >= 5.0 {
+            return (1.0 + best_f).ln();
         }
     }
     0.0
@@ -211,6 +227,116 @@ pub fn hash_string(s: &str) -> u32 {
     h
 }
 
+/// Per-query listwise context shared across all candidates of one query.
+pub struct QueryListContext {
+    pub min_emit: f64,
+    pub min_lm: f64,
+    pub max_log_freq: f64,
+    pub r_lower: String,
+    pub r_key: String,
+    pub r_key_hash: u32,
+    pub r_vow_hash: u32,
+    pub eng_ortho: f64,
+}
+
+impl QueryListContext {
+    pub fn from_candidates(
+        roman: &str,
+        cands: &[&DecodedCandidate],
+        counts: &dyn WordCounts,
+    ) -> Self {
+        let mut min_emit = f64::INFINITY;
+        let mut min_lm = f64::INFINITY;
+        let mut max_log_freq = 0.0f64;
+        for c in cands {
+            if c.emit.is_finite() {
+                min_emit = min_emit.min(c.emit);
+            }
+            if c.lm.is_finite() {
+                min_lm = min_lm.min(c.lm);
+            }
+            let lf = (1.0 + counts.count(&c.dev)).ln();
+            if lf > max_log_freq {
+                max_log_freq = lf;
+            }
+        }
+        if !min_emit.is_finite() {
+            min_emit = 0.0;
+        }
+        if !min_lm.is_finite() {
+            min_lm = 0.0;
+        }
+        let r_lower = roman.to_ascii_lowercase();
+        let r_key = crate::core::phonetic_key::collapse_key(&r_lower);
+        let r_key_hash = hash_string(&r_key);
+        let r_vow: String = r_lower
+            .bytes()
+            .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+            .map(|b| b as char)
+            .collect();
+        let r_vow_hash = hash_string(&r_vow);
+        let eng_ortho =
+            f64::from(crate::core::english_loanword_upgrade::english_orthographic_score(&r_lower));
+        Self {
+            min_emit,
+            min_lm,
+            max_log_freq,
+            r_lower,
+            r_key,
+            r_key_hash,
+            r_vow_hash,
+            eng_ortho,
+        }
+    }
+}
+
+#[inline]
+fn small_levenshtein_norm(a: &[u8], b: &[u8]) -> f64 {
+    let max_len = a.len().max(b.len());
+    if max_len == 0 {
+        return 0.0;
+    }
+    if a == b {
+        return 0.0;
+    }
+    let la = a.len().min(32);
+    let lb = b.len().min(32);
+    let mut prev = [0u16; 33];
+    let mut curr = [0u16; 33];
+    for (j, slot) in prev.iter_mut().enumerate().take(lb + 1) {
+        *slot = j as u16;
+    }
+    for i in 1..=la {
+        curr[0] = i as u16;
+        for j in 1..=lb {
+            let cost = u16::from(a[i - 1] != b[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        prev[..=lb].copy_from_slice(&curr[..=lb]);
+    }
+    prev[lb] as f64 / max_len as f64
+}
+
+#[inline]
+fn vowel_length_match_score(r_lower: &str, dev: &str) -> f64 {
+    let mut s = 0.0f64;
+    if r_lower.contains("ee") || r_lower.contains("ii") {
+        if dev.contains('ी') || dev.contains('ई') {
+            s += 1.0;
+        } else if dev.contains('ि') || dev.contains('इ') {
+            s -= 1.0;
+        }
+    }
+    if r_lower.contains("oo") || r_lower.contains("uu") {
+        if dev.contains('ू') || dev.contains('ऊ') {
+            s += 1.0;
+        } else if dev.contains('ु') || dev.contains('उ') {
+            s -= 1.0;
+        }
+    }
+    s
+}
+
 pub fn extract_dense_features(
     c: &DecodedCandidate,
     rank: usize,
@@ -218,6 +344,34 @@ pub fn extract_dense_features(
     heur_rank: usize,
     roman: &str,
     counts: &dyn WordCounts,
+) -> [f64; DENSE_DIM] {
+    let ctx = QueryListContext::from_candidates(roman, &[c], counts);
+    extract_dense_features_with_ctx(c, rank, heur, heur_rank, roman, counts, &ctx)
+}
+
+pub fn extract_dense_features_with_ctx(
+    c: &DecodedCandidate,
+    rank: usize,
+    heur: f64,
+    heur_rank: usize,
+    roman: &str,
+    counts: &dyn WordCounts,
+    ctx: &QueryListContext,
+) -> [f64; DENSE_DIM] {
+    let dev_key = crate::core::phonetic_key::devanagari_to_collapsed_key(&c.dev);
+    extract_dense_features_with_ctx_and_key(c, rank, heur, heur_rank, roman, counts, ctx, &dev_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_dense_features_with_ctx_and_key(
+    c: &DecodedCandidate,
+    rank: usize,
+    heur: f64,
+    heur_rank: usize,
+    roman: &str,
+    counts: &dyn WordCounts,
+    ctx: &QueryListContext,
+    dev_key: &str,
 ) -> [f64; DENSE_DIM] {
     let f = counts.count(&c.dev);
     let rank_pct = counts.rank_pct(&c.dev);
@@ -228,9 +382,11 @@ pub fn extract_dense_features(
     feats[3] = rank as f64;
     feats[4] = heur;
     feats[5] = heur_rank as f64;
+    let r_len = roman.chars().count();
+    let _ = rank_pct;
     feats[6] = (1.0 + f).ln();
-    feats[7] = rank_pct;
-    feats[8] = if f > 0.0 { 1.0 } else { 0.0 };
+    feats[7] = c.akshara_count as f64 / (r_len.max(1) as f64);
+    feats[8] = if f >= 20.0 { 1.0 } else { 0.0 };
     feats[9] = c.dev.chars().count() as f64;
     let matra_total: f64 = MATRAS
         .iter()
@@ -252,9 +408,78 @@ pub fn extract_dense_features(
         .last()
         .is_some_and(|ch| ch == '\u{0902}' || ch == '\u{0901}' || ch == '\u{0903}')
         as i32 as f64;
-    feats[27] = roman.chars().count() as f64;
+    let r_len = roman.chars().count();
+    feats[27] = r_len as f64;
     feats[28] = morph_effective_log_freq(&c.dev, counts);
+
+    // Listwise normalized & phonetic fidelity features (E3).
+    feats[29] = c.emit / (r_len.max(1) as f64);
+    feats[30] = c.lm / (c.akshara_count.max(1) as f64);
+    feats[31] = c.emit - ctx.min_emit;
+    feats[32] = c.lm - ctx.min_lm;
+    let kappa_exact = if !ctx.r_key.is_empty() && dev_key == ctx.r_key {
+        1.0
+    } else {
+        0.0
+    };
+    feats[33] = feats[6] * kappa_exact;
+    feats[34] = kappa_exact;
+    feats[35] = small_levenshtein_norm(dev_key.as_bytes(), ctx.r_key.as_bytes());
+    feats[36] = if crate::core::multi_key_generator::project_colloquial_keys(&c.dev)
+        .iter()
+        .any(|k| k == &ctx.r_lower)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    feats[37] = crate::core::phonetic_key::matra_fidelity_score_with_keys(
+        &ctx.r_lower,
+        &ctx.r_key,
+        &c.dev,
+        dev_key,
+    );
+    feats[38] = vowel_length_match_score(&ctx.r_lower, &c.dev);
+    let is_eng = (c.source_flags & SRC_ENGLISH) != 0;
+    feats[39] = if is_eng { ctx.eng_ortho } else { 0.0 };
+    feats[40] = f64::from(u8::from((c.source_flags & SRC_PHON_EXACT) != 0));
+    feats[41] = f64::from(u8::from((c.source_flags & SRC_PHON_FUZZY) != 0));
+    feats[42] = f64::from(u8::from((c.source_flags & SRC_MORPH) != 0));
+    feats[43] = f64::from(u8::from(is_eng));
+    feats[44] = f64::from(u8::from((c.source_flags & SRC_DECODER) != 0));
     feats
+}
+
+/// Extract both dense and sparse features for one candidate while computing
+/// `dev_key` and akshara segmentation once.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_candidate_features_with_ctx(
+    c: &DecodedCandidate,
+    rank: usize,
+    heur: f64,
+    heur_rank: usize,
+    roman: &str,
+    counts: &dyn WordCounts,
+    ctx: &QueryListContext,
+    lang: Option<usize>,
+) -> ([f64; DENSE_DIM], Vec<usize>) {
+    let dev_key = crate::core::phonetic_key::devanagari_to_collapsed_key(&c.dev);
+    let dense = extract_dense_features_with_ctx_and_key(
+        c, rank, heur, heur_rank, roman, counts, ctx, &dev_key,
+    );
+    let aks = akshara::segment(&c.dev);
+    let sparse = extract_sparse_features_with_keys(
+        &c.dev,
+        roman,
+        c.akshara_count,
+        &aks,
+        lang,
+        &ctx.r_key,
+        ctx.r_key_hash,
+        ctx.r_vow_hash,
+        &dev_key,
+    );
+    (dense, sparse)
 }
 
 /// Sparse feature slots of one candidate (language-blind).
@@ -276,7 +501,35 @@ pub fn extract_sparse_features_lang(
     aks: &[String],
     lang: Option<usize>,
 ) -> Vec<usize> {
-    let keys = sparse_keys(dev, roman, n_ak, aks);
+    let r_key = crate::core::phonetic_key::collapse_key(roman);
+    let r_key_hash = hash_string(&r_key);
+    let r_vow: String = roman
+        .bytes()
+        .filter(|b| matches!(b.to_ascii_lowercase(), b'a' | b'e' | b'i' | b'o' | b'u'))
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    let r_vow_hash = hash_string(&r_vow);
+    let dev_key = crate::core::phonetic_key::devanagari_to_collapsed_key(dev);
+    extract_sparse_features_with_keys(
+        dev, roman, n_ak, aks, lang, &r_key, r_key_hash, r_vow_hash, &dev_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_sparse_features_with_keys(
+    dev: &str,
+    roman: &str,
+    n_ak: usize,
+    aks: &[String],
+    lang: Option<usize>,
+    r_key: &str,
+    r_key_hash: u32,
+    r_vow_hash: u32,
+    dev_key: &str,
+) -> Vec<usize> {
+    let keys = sparse_keys_with_keys(
+        dev, roman, n_ak, aks, r_key, r_key_hash, r_vow_hash, dev_key,
+    );
     let mut feats = Vec::with_capacity(keys.len() * 2);
     for &(template, a, b) in &keys {
         feats.push(hash_feature(template, a, b));
@@ -291,7 +544,17 @@ pub fn extract_sparse_features_lang(
 }
 
 /// The lexicalised feature keys of one candidate: (template, arg1, arg2).
-fn sparse_keys(dev: &str, roman: &str, n_ak: usize, aks: &[String]) -> Vec<(u32, u32, u32)> {
+#[allow(clippy::too_many_arguments)]
+fn sparse_keys_with_keys(
+    dev: &str,
+    roman: &str,
+    n_ak: usize,
+    aks: &[String],
+    r_key: &str,
+    r_key_hash: u32,
+    r_vow_hash: u32,
+    dev_key: &str,
+) -> Vec<(u32, u32, u32)> {
     let mut feats = Vec::with_capacity(12);
     let dev_chars: Vec<char> = dev.chars().collect();
     let roman_bytes = roman.as_bytes();
@@ -346,6 +609,12 @@ fn sparse_keys(dev: &str, roman: &str, n_ak: usize, aks: &[String]) -> Vec<(u32,
         }
     }
 
+    // 8. Exact kappa match indicator x final character (bounded cardinality)
+    let _ = (r_vow_hash, r_key_hash);
+    let exact_kappa = u32::from(!r_key.is_empty() && dev_key == r_key);
+    let last_ch_u32 = dev_chars.last().copied().map(|c| c as u32).unwrap_or(0);
+    feats.push((11, exact_kappa, last_ch_u32));
+
     feats
 }
 
@@ -385,7 +654,7 @@ impl DenseNorm<'static> {
 impl<'a> DenseNorm<'a> {
     /// The model's own statistics, else identity.
     pub fn from_model(mean: &'a [f64], std: &'a [f64]) -> Self {
-        if mean.len() == DENSE_DIM && std.len() == DENSE_DIM {
+        if mean.len() == std.len() && !mean.is_empty() {
             Self { mean, std }
         } else {
             Self {
@@ -397,11 +666,14 @@ impl<'a> DenseNorm<'a> {
 
     #[inline]
     fn z(&self, k: usize, x: f64) -> f64 {
-        let sd = self.std[k];
+        let Some(&m) = self.mean.get(k) else {
+            return x.clamp(-8.0, 8.0);
+        };
+        let sd = self.std.get(k).copied().unwrap_or(1.0);
         if sd.abs() < 1e-12 {
             0.0
         } else {
-            (x - self.mean[k]) / sd
+            ((x - m) / sd).clamp(-8.0, 8.0)
         }
     }
 }
@@ -570,6 +842,9 @@ pub fn rerank_with_norm(
     // two halves cannot interleave.
     let full_depth = rerank_full_depth().min(n);
     let mut worst_scored = f64::INFINITY;
+    let ctx = QueryListContext::from_candidates(roman, &order, counts);
+    let w_dense: &[f64] = custom_dense_weights.unwrap_or(&[]);
+    let active_dense_dim = w_dense.len().min(DENSE_DIM);
 
     for (i, c) in order.iter().enumerate() {
         if heur_rank[i] >= full_depth {
@@ -578,22 +853,19 @@ pub fn rerank_with_norm(
             heur_std.push(norm.z(4, heur[i]));
             continue;
         }
-        let dense = extract_dense_features(c, i, heur[i], heur_rank[i], roman, counts);
-        let aks = akshara::segment(&c.dev);
-        let sparse = extract_sparse_features_lang(
-            &c.dev,
+        let (dense, sparse) = extract_candidate_features_with_ctx(
+            c,
+            i,
+            heur[i],
+            heur_rank[i],
             roman,
-            c.akshara_count,
-            &aks,
+            counts,
+            &ctx,
             lang.map(|l| l.index),
         );
 
         let mut s = 0.0f64;
-        let w_dense: &[f64] = match custom_dense_weights {
-            Some(w) if w.len() >= DENSE_DIM => w,
-            _ => &[],
-        };
-        for (k, &xk) in dense.iter().enumerate() {
+        for (k, &xk) in dense.iter().enumerate().take(active_dense_dim) {
             let wk = w_dense.get(k).copied().unwrap_or(0.0)
                 + lang.map_or(0.0, |l| l.dense.get(k).copied().unwrap_or(0.0));
             // Exp 6: a NaN weight or feature must not poison the whole list.
@@ -699,7 +971,7 @@ pub fn feature_names() -> [&'static str; DENSE_DIM] {
         "heuristic",
         "heuristic_rank",
         "log1p_freq",
-        "freq_rank_pct",
+        "akshara_per_roman",
         "in_vocab",
         "len_dev",
         "matra_total",
@@ -721,6 +993,22 @@ pub fn feature_names() -> [&'static str; DENSE_DIM] {
         "ends_nasal_visarga",
         "len_roman",
         "morph_effective_log_freq",
+        "emit_per_roman",
+        "lm_per_akshara",
+        "emit_margin",
+        "lm_margin",
+        "kappa_log_freq",
+        "kappa_exact",
+        "kappa_edit_norm",
+        "colloquial_exact",
+        "matra_fidelity",
+        "vowel_length_match",
+        "english_ortho_x_eng",
+        "is_phon_exact",
+        "is_phon_fuzzy",
+        "is_morph",
+        "is_english",
+        "is_decoder",
     ]
 }
 

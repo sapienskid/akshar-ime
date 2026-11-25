@@ -30,8 +30,15 @@ pub fn english_to_devanagari(word: &str) -> Vec<String> {
 
     let mut results = Vec::with_capacity(4);
 
-    // 1. Nepali case-marker / postposition detachment.
-    // If an English word has a Romanized Nepali postposition attached (e.g. decemberma -> दिसम्बर + मा):
+    // 1. Transduce the full word first so English words ending in -le/-ma/-ko
+    //    (e.g. danville, google, mobile, diploma) are never shadowed by suffix stripping.
+    for cand in transduce_word(lower) {
+        if !results.contains(&cand) {
+            results.push(cand);
+        }
+    }
+
+    // 2. Nepali case-marker / postposition detachment (e.g. decemberma -> दिसम्बरमा).
     let postpositions: &[(&str, &str)] = &[
         ("haru", "हरू"),
         ("mathi", "माथि"),
@@ -57,16 +64,6 @@ pub fn english_to_devanagari(word: &str) -> Vec<String> {
                     results.push(full);
                 }
             }
-            if !results.is_empty() {
-                return results;
-            }
-        }
-    }
-
-    // 2. Transduce the word directly
-    for cand in transduce_word(lower) {
-        if !results.contains(&cand) {
-            results.push(cand);
         }
     }
 
@@ -471,7 +468,7 @@ fn transduce_base(word: &str) -> Vec<String> {
             continue;
         }
         if rem.starts_with("gl") {
-            tokens.push("ग्ला");
+            tokens.push("ग्ल");
             i += 2;
             continue;
         }
@@ -783,7 +780,7 @@ fn map_onset(s: &str) -> Option<&'static str> {
         "br" => Some("ब्र"),
         "fr" => Some("फ्र"),
         "fl" => Some("फ्ल"),
-        "gl" => Some("ग्ला"),
+        "gl" => Some("ग्ल"),
         "sh" => Some("श"),
         "ch" => Some("च"),
         "th" => Some("थ"),

@@ -71,6 +71,9 @@ pub struct TranslitModel {
     /// Runtime index from akshara string -> id.  Not serialised; built on load.
     #[serde(skip)]
     pub akshara_index: FxHashMap<String, u32>,
+    /// Runtime index from chunk string -> id.  Not serialised; built on load.
+    #[serde(skip)]
+    pub chunk_index: FxHashMap<String, u32>,
     /// Runtime id of [`END_OF_WORD`], if the model was trained with it.
     #[serde(skip)]
     pub eow_id: Option<u32>,
@@ -99,21 +102,32 @@ impl TranslitModel {
             .map(|i| i as u32)
     }
 
-    /// Emission weight of akshara emitting `chunk` (-log P), +inf if unseen.
-    pub fn emission_weight(&self, akshara_id: u32, chunk: &str) -> f64 {
-        let Some(chunk_id) = self
-            .chunks
+    #[inline]
+    pub fn chunk_id(&self, chunk: &str) -> Option<u32> {
+        if !self.chunk_index.is_empty() {
+            return self.chunk_index.get(chunk).copied();
+        }
+        self.chunks
             .iter()
             .position(|c| c == chunk)
             .map(|i| i as u32)
-        else {
-            return f64::INFINITY;
-        };
+    }
+
+    #[inline]
+    pub fn emission_weight_id(&self, akshara_id: u32, chunk_id: u32) -> f64 {
         self.emissions
             .get(akshara_id as usize)
             .and_then(|list| find_weight(list, chunk_id))
             .map(|w| w as f64)
             .unwrap_or(f64::INFINITY)
+    }
+
+    /// Emission weight of akshara emitting `chunk` (-log P), +inf if unseen.
+    pub fn emission_weight(&self, akshara_id: u32, chunk: &str) -> f64 {
+        let Some(cid) = self.chunk_id(chunk) else {
+            return f64::INFINITY;
+        };
+        self.emission_weight_id(akshara_id, cid)
     }
 
     /// Emission probability P(chunk | akshara) directly.
@@ -256,13 +270,19 @@ impl TranslitModel {
         self.build_akshara_index();
     }
 
-    /// Rebuild the runtime akshara-string -> id index.
+    /// Rebuild the runtime akshara-string and chunk-string -> id indices.
     pub fn build_akshara_index(&mut self) {
         self.akshara_index = self
             .aksharas
             .iter()
             .enumerate()
             .map(|(i, a)| (a.clone(), i as u32))
+            .collect();
+        self.chunk_index = self
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.clone(), i as u32))
             .collect();
         // Only a model that kept its end-of-word transitions can score word
         // endings.  Packers before the fix pruned every transition into </w>
@@ -291,9 +311,9 @@ impl TranslitModel {
 }
 
 // ---------------------------------------------------------------------------
-// Internal chunk packing: a chunk of up to 4 lowercase ASCII letters is packed
-// into a u32 (5 bits per letter + 4 length bits).  Used by the trainer for
-// allocation-free emission lookups.
+// Internal chunk packing: a chunk of up to `MAX_CHUNK` (5) lowercase ASCII
+// letters is packed into a u32 (5 bits per letter + 4 length bits). Used by
+// the trainer for allocation-free emission lookups.
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -367,6 +387,7 @@ mod tests {
             trigram_backoff: vec![],
             trigram_index: FxHashMap::default(),
             akshara_index: FxHashMap::default(),
+            chunk_index: FxHashMap::default(),
             eow_id: None,
         };
         assert!(m.validate());
@@ -390,6 +411,7 @@ mod tests {
             trigram_backoff: vec![],
             trigram_index: FxHashMap::default(),
             akshara_index: FxHashMap::default(),
+            chunk_index: FxHashMap::default(),
             eow_id: None,
         };
         // seen: direct weight

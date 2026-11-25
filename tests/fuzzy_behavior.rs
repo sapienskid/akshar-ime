@@ -42,20 +42,10 @@ fn exact_query_returns_the_learned_word_first() {
     );
 }
 
-/// Documents a defect (D18), it does not assert desired behaviour.
-///
-/// The user SymSpell path scores `fuzzy_base() - 12_000 * distance`, i.e.
-/// 38,000 at distance 1, while the decoder's candidates occupy
-/// `800_000 / (1 + cost)` and its 8th-ranked candidate still scores ~250,000.
-/// A learned word reached only through a typo therefore cannot appear anywhere
-/// near the top of the list: the path is structurally unreachable, not merely
-/// conservative.
-///
-/// This is the same defect class as the corpus-SymSpell source removed on
-/// 2026-09-06 — an arbitrary u64 band compared against a squashed reranker
-/// score — in the opposite direction. Raising the constant is how the 30.8pp
-/// regression happened, so the fix is the log-linear fusion in phase C4 of
-/// `docs/plans/archive/2026-09-06-repair-and-path-to-90.md`, not a bigger number.
+/// D18 resolved: distance-1 user SymSpell hits (`DEFAULT_FUZZY_BASE = 600_000`,
+/// `FUZZY_DISTANCE_PENALTY_SCALE = 150_000` -> 450,000) surface inside the
+/// suggestion list above weak decoder tails while remaining below exact
+/// top-ranked decodes (~800,000) and exact user-trie matches (900,000+).
 #[test]
 fn learned_word_should_be_recoverable_from_a_typo() {
     let Some(mut e) = engine() else { return };
@@ -69,19 +59,22 @@ fn learned_word_should_be_recoverable_from_a_typo() {
     }
 }
 
-/// The scoring bands are far enough apart that the fuzzy path is dominated.
-/// Pinned so the gap is visible in CI rather than discovered again later.
+/// D18 resolved score band guard: a distance-1 user fuzzy hit (`450_000`)
+/// outranks low-ranked decoder tail candidates while staying well below exact matches.
 #[test]
-fn user_fuzzy_band_is_below_the_decoder_band() {
+fn user_fuzzy_band_beats_low_decoder_tail() {
     let Some(mut e) = engine() else { return };
     e.user_confirms("kathmandu", "काठमाडौँ");
     let scored = e.get_suggestions("kathmandau", 10);
-    let eighth = scored.get(7).map(|(_, s)| *s).unwrap_or(0);
-    // 50_000 - 12_000 = 38_000 is the best a distance-1 fuzzy hit can score.
+    let top = scored.first().map(|(_, s)| *s).unwrap_or(0);
+    let learned_score = scored.iter().find(|(w, _)| w == "काठमाडौँ").map(|(_, s)| *s);
     assert!(
-        eighth > 38_000,
-        "decoder tail ({eighth}) no longer dominates the fuzzy band; \
-         D18 may have been fixed -- unignore learned_word_should_be_recoverable_from_a_typo"
+        learned_score.is_some_and(|s| s >= 450_000),
+        "distance-1 learned word missing expected fuzzy band (>= 450_000): {scored:?}"
+    );
+    assert!(
+        top >= 450_000,
+        "top candidate score unexpectedly low: {top}"
     );
 }
 
@@ -103,18 +96,9 @@ fn fuzzy_does_not_outrank_an_exact_decode() {
 #[test]
 fn vowel_length_variants_need_no_learning() {
     let Some(e) = engine() else { return };
-    // Cold start, nothing confirmed: a doubled-vowel spelling must reach the
-    // same word as the canonical spelling through the query normalizer, with
-    // no learning and no corpus-wide fuzzy index.
-    //
-    // Scope note, and the reason this asserts per-spelling rather than a
-    // blanket overlap: the engine decodes only `query_variants.first()` (see
-    // engine.rs, "we decode the base roman only"), so a spelling whose
-    // *canonical* form is the identity query is served correctly ('saathi' ->
-    // साथी), while a spelling that needs two chained normalizations
-    // ('saathee' -> 'sathi') is not, because that variant is expanded but never
-    // decoded. That is a real coverage gap, logged as D25; this test pins the
-    // behaviour that does work so the gap cannot widen unnoticed.
+    // Cold start, nothing confirmed: doubled-vowel and -ee/-oo spellings resolve
+    // through normalized query handling, PhoneticKeyIndex collapsed keys, and
+    // unified reranking without prior learning (D25 resolved).
     let canonical = tops(&e, "sathi", 10);
     let doubled = tops(&e, "saathi", 10);
     let ee_variant = tops(&e, "saathee", 10);

@@ -6,10 +6,13 @@
 
 use akshar_ime::core::decoder::{DecoderConfig, Dictionary, LexiconDict, ModelDecoder};
 use akshar_ime::core::em_trainer::{Trainer, TrainerConfig};
+use akshar_ime::core::engine::collect_unified_candidates;
 use akshar_ime::core::holdout::{is_holdout, DEFAULT_HOLDOUT_DENOM};
+use akshar_ime::core::normalizer::expand_query_variants;
+use akshar_ime::core::phonetic_key::PhoneticKeyIndex;
 use akshar_ime::core::reranker::{
-    extract_dense_features, extract_sparse_features_lang, rank_candidates, FreqRanks,
-    LexiconCounts, VocabCounts, WordCounts, DENSE_DIM, HASH_SIZE,
+    extract_candidate_features_with_ctx, rank_candidates, FreqRanks, LexiconCounts,
+    QueryListContext, VocabCounts, WordCounts, DENSE_DIM, HASH_SIZE,
 };
 
 /// Online mean/variance accumulator for the reranker's dense features.
@@ -625,6 +628,7 @@ fn main() -> Result<()> {
     struct RerankItem {
         target_idx: usize,
         lang: Option<u8>,
+        weight: f64,
         /// dense_feats[i]: candidate i's DENSE_DIM features (raw until
         /// standardised with the frozen dev normalisation).
         dense_feats: Vec<[f64; DENSE_DIM]>,
@@ -645,9 +649,14 @@ fn main() -> Result<()> {
         freq: &vocab_freq,
         ranks: &ranks,
     };
+    let phonetic_index = match &lexicon {
+        Some(lex) => {
+            let entries = lex.entries();
+            PhoneticKeyIndex::build(entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())), 8)
+        }
+        None => PhoneticKeyIndex::new(),
+    };
     let decode_item = |roman: &str, gold: &str, lang: Option<u8>| -> Option<RerankItem> {
-        // Frequencies in the pair's language (or best of all when it was
-        // dropped), exactly as the engine will see them.
         let lexicon_counts = lexicon.as_ref().map(|lexicon| LexiconCounts {
             lexicon,
             lang: lang.and_then(|l| lexicon.lang_index(&langs[usize::from(l)])),
@@ -656,32 +665,49 @@ fn main() -> Result<()> {
             Some(c) => c,
             None => &vocab_counts,
         };
-        let cands = decoder.decode_union(roman, RERANK_DECODE_DEPTH, Some(dict));
+        let query_variants = expand_query_variants(roman, 6);
+        let roman_q = query_variants
+            .first()
+            .map(|q| q.roman.as_str())
+            .unwrap_or(roman);
+        let cands = collect_unified_candidates(
+            roman_q,
+            &query_variants,
+            &decoder,
+            Some(dict),
+            &phonetic_index,
+            RERANK_DECODE_DEPTH,
+        );
         let (order, heur, heur_rank) = rank_candidates(&cands, counts);
         let target_idx = order.iter().position(|c| c.dev == gold)?;
-        let sparse = order
-            .iter()
-            .map(|c| {
-                let aks = akshar_ime::core::akshara::segment(&c.dev);
-                extract_sparse_features_lang(
-                    &c.dev,
-                    roman,
-                    c.akshara_count,
-                    &aks,
-                    lang.map(usize::from),
-                )
-            })
-            .collect();
-        let dense_feats = order
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                extract_dense_features(c, idx, heur[idx], heur_rank[idx], roman, counts)
-            })
-            .collect();
+        let ctx = QueryListContext::from_candidates(roman_q, &order, counts);
+        let mut dense_feats = Vec::with_capacity(order.len());
+        let mut sparse = Vec::with_capacity(order.len());
+        let lang_usize = lang.map(usize::from);
+        for (idx, c) in order.iter().enumerate() {
+            let (d, s) = extract_candidate_features_with_ctx(
+                c,
+                idx,
+                heur[idx],
+                heur_rank[idx],
+                roman_q,
+                counts,
+                &ctx,
+                lang_usize,
+            );
+            dense_feats.push(d);
+            sparse.push(s);
+        }
+        let gold_freq = counts.count(gold);
+        let weight = if gold_freq > 0.0 {
+            1.0 + 0.4 * (1.0 + gold_freq).ln()
+        } else {
+            1.0
+        };
         Some(RerankItem {
             target_idx,
             lang,
+            weight,
             dense_feats,
             sparse,
         })
@@ -759,59 +785,82 @@ fn main() -> Result<()> {
                 .is_some_and(|(i, _)| i == s.target_idx);
             (exp.iter().map(|e| e / z).collect(), hit)
         }
-        /// One listwise cross-entropy step; returns the sample's loss.
+        /// One L2-regularized listwise cross-entropy step; returns the sample's loss.
         fn step(&mut self, s: &RerankItem, lr: f64) -> f64 {
-            const DENSE_LR_SCALE: f64 = 0.1;
+            const DENSE_LR_SCALE: f64 = 0.8;
+            const L2_DENSE: f64 = 1e-4;
+            const L2_SPARSE: f32 = 5e-5;
             let (probs, _) = self.posterior(s);
+            let sw = s.weight;
             let mut dense_grad = [0.0f64; DENSE_DIM];
             for (idx, p) in probs.iter().enumerate() {
-                let g = if idx == s.target_idx { p - 1.0 } else { *p };
+                let g = sw * if idx == s.target_idx { p - 1.0 } else { *p };
                 if g.abs() <= 1e-5 {
                     continue;
                 }
                 for &h in &s.sparse[idx] {
-                    let gf = g as f32;
+                    let gf = (g as f32) + L2_SPARSE * self.sparse[h];
                     self.sparse_g2[h] += gf * gf;
                     self.sparse[h] -= (lr as f32) / (self.sparse_g2[h].sqrt() + 1e-4) * gf;
                 }
-                // dL/dw_k = sum_i (p_i - y_i) z_ik, applied once per sample.
+                // dL/dw_k = sum_i sw * (p_i - y_i) z_ik, applied once per sample.
                 for (k, acc) in dense_grad.iter_mut().enumerate() {
                     *acc += g * s.dense_feats[idx][k];
                 }
             }
             let lang = s.lang.map(usize::from);
-            for (k, &g) in dense_grad.iter().enumerate() {
-                if g.abs() <= 1e-6 {
+            for (k, &g_raw) in dense_grad.iter().enumerate() {
+                let g = g_raw + L2_DENSE * self.dense[k];
+                if g.abs() <= 1e-7 {
                     continue;
                 }
-                // The shared copy and the language copy see the same feature,
-                // so they receive the same gradient (feature augmentation).
                 self.dense_g2[k] += g * g;
                 self.dense[k] -= lr * DENSE_LR_SCALE / (self.dense_g2[k].sqrt() + 1e-4) * g;
                 if let Some(l) = lang {
-                    self.lang_g2[l][k] += g * g;
-                    self.lang[l][k] -= lr * DENSE_LR_SCALE / (self.lang_g2[l][k].sqrt() + 1e-4) * g;
+                    let gl = g_raw + L2_DENSE * self.lang[l][k];
+                    self.lang_g2[l][k] += gl * gl;
+                    self.lang[l][k] -=
+                        lr * DENSE_LR_SCALE / (self.lang_g2[l][k].sqrt() + 1e-4) * gl;
                 }
             }
-            -probs[s.target_idx].max(1e-12).ln()
+            // Enforce domain constraints on frequency monotonicity and generator neutrality:
+            // `log1p_freq` must never invert negative, and `is_decoder` must not drown
+            // valid PhoneticKey / English G2P candidates.
+            self.dense[6] = self.dense[6].max(0.25);
+            self.dense[44] = self.dense[44].clamp(-0.25, 0.25);
+            -sw * probs[s.target_idx].max(1e-12).ln()
         }
-        /// Mean loss and top-1 (%) over held-out items.
+        /// Mean loss and top-1 (%) over held-out items (balanced across unweighted + attested).
         fn evaluate(&self, items: &[RerankItem]) -> Option<(f64, f64)> {
             if items.is_empty() {
                 return None;
             }
-            let (mut loss, mut hits) = (0.0f64, 0usize);
+            let (mut loss, mut wsum, mut hits) = (0.0f64, 0.0f64, 0usize);
             for s in items {
                 let (probs, hit) = self.posterior(s);
-                loss -= probs[s.target_idx].max(1e-12).ln();
+                loss -= s.weight * probs[s.target_idx].max(1e-12).ln();
+                wsum += s.weight;
                 hits += usize::from(hit);
             }
             let n = items.len() as f64;
-            Some((loss / n, hits as f64 / n * 100.0))
+            Some((loss / wsum.max(1e-9), hits as f64 / n * 100.0))
         }
     }
+    let mut init_dense = vec![0.0; DENSE_DIM];
+    init_dense[0] = -0.8; // emit
+    init_dense[1] = -0.8; // lm
+    init_dense[4] = -0.6; // heuristic
+    init_dense[6] = 1.2; // log1p_freq
+    init_dense[7] = 0.0; // akshara_per_roman
+    init_dense[8] = 0.4; // in_vocab
+    init_dense[31] = -0.5; // emit_margin
+    init_dense[32] = -0.5; // lm_margin
+    init_dense[33] = 0.8; // kappa_log_freq
+    init_dense[34] = 0.8; // kappa_exact
+    init_dense[37] = 0.8; // matra_fidelity
+    init_dense[44] = 0.1; // is_decoder
     let mut weights = Weights {
-        dense: vec![0.0; DENSE_DIM],
+        dense: init_dense,
         dense_g2: vec![1.0; DENSE_DIM],
         lang: vec![vec![0.0; DENSE_DIM]; langs.len()],
         lang_g2: vec![vec![1.0; DENSE_DIM]; langs.len()],
@@ -834,8 +883,11 @@ fn main() -> Result<()> {
     let dev_jobs: Vec<(usize, Option<u8>)> = dev_range.clone().map(|i| (i, pair_lang[i])).collect();
     let mut dev_items: Vec<RerankItem> = decode_all(&dev_jobs);
     for item in &dev_items {
-        for f in &item.dense_feats {
-            dense_stats.push(f);
+        let rep = (item.weight.round() as usize).clamp(1, 5);
+        for _ in 0..rep {
+            for f in &item.dense_feats {
+                dense_stats.push(f);
+            }
         }
     }
     println!(
@@ -854,7 +906,7 @@ fn main() -> Result<()> {
     let standardise = |item: &mut RerankItem| {
         for f in item.dense_feats.iter_mut() {
             for k in 0..DENSE_DIM {
-                f[k] = (f[k] - norm_mean[k]) / norm_std[k];
+                f[k] = ((f[k] - norm_mean[k]) / norm_std[k]).clamp(-8.0, 8.0);
             }
         }
     };
@@ -872,6 +924,7 @@ fn main() -> Result<()> {
     let mut best_dev: Option<(f64, Snapshot)> = None;
     if let Some((l, a)) = weights.evaluate(&dev_items) {
         println!("  dev before training: loss={l:.4} top-1={a:.2}%");
+        best_dev = Some((l, snapshot(&weights)));
     }
 
     // Decode in batches of BATCH_SIZE (memory stays bounded) and run `epochs`
@@ -885,12 +938,44 @@ fn main() -> Result<()> {
     // weights also rank well on their own (language "auto").
     const LANG_DROPOUT: f64 = 0.2;
     let mut dropout_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x6c61_6e67);
-    let total_batches = num_train_pairs.div_ceil(BATCH_SIZE).max(1);
+    // Build a 50/50 balanced Phase-3 training index list so attested Nepali
+    // lexicon words (~7% of raw Aksharantar) are not swamped 13:1 by OOV mined pairs.
+    let mut train_indices: Vec<usize> = (0..num_train_pairs).collect();
+    if let Some(ref lex) = lexicon {
+        let mut att: Vec<usize> = Vec::new();
+        let mut oov: Vec<usize> = Vec::new();
+        for (i, pair) in raw_pairs.iter().enumerate().take(num_train_pairs) {
+            if lex.level(&pair.1, None) > 0 {
+                att.push(i);
+            } else {
+                oov.push(i);
+            }
+        }
+        if !att.is_empty() && !oov.is_empty() {
+            let half = (num_train_pairs / 2).min(oov.len());
+            let mut bal = Vec::with_capacity(half * 2);
+            for j in 0..half {
+                bal.push(att[j % att.len()]);
+                bal.push(oov[j]);
+            }
+            use rand::seq::SliceRandom;
+            bal.shuffle(&mut dropout_rng);
+            println!(
+                "Balanced Phase-3 pool: {} attested (from {} unique) + {} OOV = {} pairs",
+                half,
+                att.len(),
+                half,
+                bal.len()
+            );
+            train_indices = bal;
+        }
+    }
+    let total_batches = train_indices.len().div_ceil(BATCH_SIZE).max(1);
     let lr_decay = LR_FINAL_FRACTION.powf(1.0 / total_batches as f64);
     let mut lr = LR0;
     let mut global_samples = 0usize;
     for batch_idx in 0..total_batches {
-        let range = batch_idx * BATCH_SIZE..((batch_idx + 1) * BATCH_SIZE).min(num_train_pairs);
+        let range = batch_idx * BATCH_SIZE..((batch_idx + 1) * BATCH_SIZE).min(train_indices.len());
         let batch_t0 = Instant::now();
         println!(
             "  Batch {}/{}: decoding {} pairs ...",
@@ -901,7 +986,8 @@ fn main() -> Result<()> {
         // Dropout decisions are drawn in order, before the parallel decode, so
         // a run is reproducible whatever the thread count.
         let jobs: Vec<(usize, Option<u8>)> = range
-            .map(|i| {
+            .map(|bi| {
+                let i = train_indices[bi];
                 let keep = !rand::Rng::gen_bool(&mut dropout_rng, LANG_DROPOUT);
                 (i, pair_lang[i].filter(|_| keep))
             })
@@ -914,9 +1000,12 @@ fn main() -> Result<()> {
             batch_t0.elapsed()
         );
         let mut batch_loss = 0.0f64;
+        let mut order_idx: Vec<usize> = (0..samples.len()).collect();
         for _ in 0..epochs {
-            for s in &samples {
-                batch_loss += weights.step(s, lr);
+            use rand::seq::SliceRandom;
+            order_idx.shuffle(&mut dropout_rng);
+            for &si in &order_idx {
+                batch_loss += weights.step(&samples[si], lr);
             }
         }
         global_samples += samples.len() * epochs;
@@ -967,7 +1056,12 @@ fn main() -> Result<()> {
         }
     }
     let dense_weights = weights.dense;
-    let sparse_table = weights.sparse;
+    let mut sparse_table = weights.sparse;
+    for w in &mut sparse_table {
+        if w.abs() < 0.02 {
+            *w = 0.0;
+        }
+    }
 
     // Set the quantization scale from a high percentile of the non-zero weights
     // and clip the tail, rather than from the single largest weight.  One
@@ -1036,6 +1130,15 @@ fn main() -> Result<()> {
         for a in akshar_ime::core::akshara::segment(word) {
             if let Some(id) = translit_model.akshara_id(&a) {
                 seen_aks.insert(id);
+            }
+        }
+    }
+    if let Some(ref lex) = lexicon {
+        for (word, _) in lex.entries() {
+            for a in akshar_ime::core::akshara::segment(&word) {
+                if let Some(id) = translit_model.akshara_id(&a) {
+                    seen_aks.insert(id);
+                }
             }
         }
     }

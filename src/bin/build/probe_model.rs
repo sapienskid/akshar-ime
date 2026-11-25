@@ -12,17 +12,38 @@ fn main() {
     let mut word: Option<String> = None;
     let mut model_path = "data/akshar.model".to_string();
     let mut inspect_mode = false;
+    let mut extract_lexicon: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => model_path = args.next().unwrap_or_else(|| model_path.clone()),
             "--inspect" => inspect_mode = true,
+            "--extract-lexicon" => extract_lexicon = args.next(),
             "-h" | "--help" => {
-                println!("usage: probe_model [word] [--model path] [--inspect]");
+                println!(
+                    "usage: probe_model [word] [--model path] [--inspect] [--extract-lexicon path]"
+                );
                 return;
             }
             other => word = Some(other.to_string()),
         }
+    }
+
+    if let Some(out_path) = extract_lexicon {
+        let unified = akshar_ime::core::unified::UnifiedModel::load(Path::new(&model_path))
+            .expect("load unified model");
+        let lex_data = unified
+            .lexicon
+            .expect("model does not contain an embedded lexicon");
+        let totals = vec![0u64; lex_data.langs.len()];
+        let bytes = bincode::serialize(&(lex_data, totals)).expect("serialize lexicon");
+        std::fs::write(&out_path, &bytes).expect("write lexicon");
+        println!(
+            "Extracted lexicon ({:.2} MB) to {}",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            out_path
+        );
+        return;
     }
 
     if inspect_mode {

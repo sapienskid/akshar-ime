@@ -1,20 +1,17 @@
 //! Upgraded English & Code-Mixed Phonetic Transducer for Akshar IME.
 //!
-//! Addresses four failure modes identified in `src/core/english_phonetic.rs`:
-//! 1. Nativized South Asian / Nepali ARPAbet-to-Devanagari phonological rules
-//!    (e.g., `V` -> `भ` primary / `व` secondary, `/æ/` (`AE`) -> palatalized `या`,
-//!    non-rhotic British/Nepali vowel realizations, and a curated Nepali loanword
-//!    override lexicon for nativized forms like `biscuit` -> `बिस्कुट`).
-//! 2. Recursive Nepali morphological suffix & clitic detachment (`-harulai`,
-//!    `-haruko`, `-bata`, `-dekhi`, `-sanga`, `-lai`, `-le`, `-ko/-ka/-ki`, `-ma`,
-//!    `-chha`/`-xa`, `-bhayo`/`-vayo`) so inflected code-mixed inputs like
-//!    `facebookma` -> `फेसबुकमा` and `linkharulai` -> `लिङ्कहरूलाई` work out-of-the-box.
-//! 3. Cross-Script Homograph Collision Gate (`HomographGate`) so short Roman
-//!    strings that exist in both CMUdict and core Nepali (`man`, `din`, `ram`,
-//!    `ban`, `kam`, `pan`, `ma`, `to`, `ho`, `ko`, `ta`) keep the native Nepali
-//!    word at Rank #1 in cold start while keeping the English loanword in Top-5.
-//! 4. Browser extension raw-Latin pass-through detection for URLs, emails,
-//!    @handles, #hashtags, and code identifiers.
+//! Combines:
+//! 1. Rule-based English-to-Devanagari grapheme-to-phoneme transduction (`english_phonetic`
+//!    plus orthographic vowel/consonant/syllable rules and letter-name acronyms).
+//! 2. Nepali morphological suffix & clitic detachment (`-harulai`, `-haruko`,
+//!    `-bata`, `-dekhi`, `-sanga`, `-lai`, `-le`, `-ko/-ka/-ki`, `-ma`, `-chha`/`-xa`,
+//!    `-bhayo`/`-vayo`) so inflected code-mixed inputs like `facebookma` -> `फेसबुकमा`
+//!    and `linkharulai` -> `लिङ्कहरूलाई` work out-of-the-box.
+//! 3. Orthographic English likelihood cues (`english_orthographic_score`, used both by
+//!    this module's confidence estimate and the unified reranker in `reranker.rs`).
+//! 4. Raw-Latin special-token handling for URLs, emails, `@handles`, `#hashtags`,
+//!    code identifiers, time expressions (`10am`, `10:30pm`, `a.m.`, `p.m.`),
+//!    units (`10kg`), and uppercase acronyms.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnglishCandidate {

@@ -38,13 +38,11 @@ pub struct WasmEngine {
 impl WasmEngine {
     /// Create an engine from raw bytes already fetched in JS.
     ///
-    /// `model_bytes` is the `translit_model.bin` file as Uint8Array.
-    /// `lexicon_bytes` is accepted and IGNORED. The corpus lexicon was removed
-    /// in v1.1.0 (it measured 0.00pp on every split and was dead by
-    /// construction on the unified-container path); the parameter is retained
-    /// so existing `createEngine(model, lexicon, weights)` callers keep
-    /// working. Pass `null`.
-    /// `reranker_json` may be null/undefined for default weights.
+    /// `model_bytes` is the unified `akshar.model` container (carrying the translit
+    /// model, reranker weights, and v8 embedded lexicon) or a legacy `translit_model.bin`.
+    /// `lexicon_bytes` is accepted for backwards API compatibility with older
+    /// `createEngine(model, lexicon, weights)` callers and ignored (pass `null`).
+    /// `reranker_json` may be null/undefined for model-embedded weights.
     #[wasm_bindgen(constructor)]
     pub fn from_bytes(
         model_bytes: &[u8],

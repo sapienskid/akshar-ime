@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0 (Unreleased / 2026-11-25) — Akshara Phonetic EM, Unified 45-Feature Reranker, and Sub-Millisecond Lattice
+
+### Core & Training Improvements (Experiments E1–E4)
+
+- **Zero-retrain correctness fixes (E1):** Fixed UTF-8 panic in `collapse_key`, preserved `"ng"` vs `"n"`, nukta handling and `ॅ`/`ॉ` in `project_devanagari`, removed vowel-less `skeleton` pollution from `PhoneticKeyIndex::build`, deduplicated `strip_roman_suffixes` by `(rsuf, dsuf)`, fixed inverted word-final schwa rule in `multi_key_generator`, fixed premature postposition return (`google`, `mobile`, `danville`) and `"gl"` typo in `english_phonetic`, fixed `ContextModel` bigram count-1 boost, cached env vars via `OnceLock`, and fixed Stage-6 negative bonus / user-trie band clamping.
+- **Akshara-level phonetic DP, KN normalization, & reverse-index prior (E2):** Replaced `align_emissive` in `em_trainer` with stack-allocated akshara phonetic Viterbi DP (`align_aksharas_dp`), seeded colloquial variants cleanly, normalized EM M-step `prior_mass`, fixed Kneser-Ney `discount_for(0)` / clamping / per-`b` `p_cont`, preserved `lexicon.entries()` aksharas in Phase 4 pruning, sorted `reverse[chunk]` truncation by `-log P(chunk | a) + 0.85 * unigram_kn(a)` (`MAX_AKSHARAS_PER_CHUNK = 24`), and set `prune_lm --trigram-threshold 1e-4` **before** `calibrate_blend`.
+- **Unified 45-feature multi-source reranker (E3):** Expanded `DENSE_DIM = 45` (length-normalized `emit`/`lm`, margins, `akshara_per_roman` replacing collinear `rank_pct`, `in_core_vocab`, `kappa_exact`, `kappa_edit_norm`, `colloquial_exact`, `matra_fidelity`, `vowel_length_match`, `english_ortho_x_eng`, 5 provenance flags), bounded sparse templates (`1..7` + `11`, `4.25%` occupancy), O(1) `chunk_id` lookup, `QueryChunkTable` + `score_candidate_with_table`, shared `collect_unified_candidates`, balanced 50/50 attested/OOV Phase-3 training (`gamma = 0.6`), eliminating cold-start `u64` band cliffs and Stage-6 hacks.
+- **Sub-millisecond lattice & frontend hygiene (E4 / Step 5):** Shared `edges_by_pos` + `compute_backward_min_emit` dead-end pruning across `decode_union`, `FxHashMap` reverse lookup, stack-allocated candidate Viterbi DP, zero-alloc ASCII `lookup_fuzzy`, `DECODER_BEAM = 24`, `DEFAULT_RERANK_FULL_DEPTH = 64`, `AKSHAR_PHON_MIN_LEVEL = 12` default, selective `"ee"`/`"oo"` + stalled fallback resolving D25 (`saathee -> साथी`), bracketed special-token wrappers (`"(10am)" -> "(१० AM)"`), and `akshar-ime.js` `keyup` listener cleanup.
+
+### Measured Results (`data/akshar.model`, 10.05 MB, 1 thread)
+
+- **Held-out Test (`test.jsonl`, n = 4,101):** Pooled Top-1 `62.03% ->` **`65.84%`** (`+3.80pp`, `p = 2.27e-12`), Top-3 `74.71% ->` **`79.83%`**, In-List@8 `80.74% ->` **`85.93%`** (`+5.19pp`, `p = 1.58e-29`), Reach@50 `87.03% ->` **`91.00%`**, MRR `0.689 ->` **`0.734`**; `AK-Freq` **`84.72%`** (`86.67%` lenient, `95.59%` in@8), `AK-NEF` **`37.94%`** (`+6.98pp`), `AK-NEI` **`51.36%`** (`+4.93pp`). Single-thread latency: **`0.712–0.785 ms`** mean (`p99 1.683–1.821 ms`, vs `1.400 ms` / `p99 5.161 ms` v1.3.0 baseline).
+- **Validation (`valid.jsonl`, n = 2,804):** Pooled Top-1 `66.48% ->` **`70.86%`** (`+4.38pp`), Top-3 **`89.16%`**, In-List@8 `90.55% ->` **`95.44%`**, Reach@50 **`97.50%`**, `IndicCorp` **`65.26%`** top-1 (`95.07%` in@8).
+- **`eval_session` (`n=20,000`):** `80.32%` cold / `98.17%` session. **`eval_stratified` (`n=173`):** `80.35%` valid top-1, `97.69%` Popup@5, `98.84%` InList@8.
+
 ## 1.3.0 — Code-mixed input, times, units and acronyms
 
 The Nepali decoder is unchanged. This release adds the candidate sources a real

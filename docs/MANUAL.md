@@ -68,8 +68,8 @@ below; CI (`.github/workflows/ci.yml`) runs only the first -- it does not
 fetch data, train, or check that the from-scratch sequence below still works.
 
 ```sh
-make release        # build the engine -- no data needed (build.rs, §17)
-make test            # unit + integration tests, including the accuracy guard
+make release        # build the engine -- no data needed at compile time
+make test           # unit + integration tests, including the accuracy guard
 ```
 
 **From-scratch model**, in order (each step is idempotent; re-run any one
@@ -107,11 +107,9 @@ independently timed this session.
 **Measuring it:**
 
 ```sh
-make eval-langs                    # §2.3's table: per-language top-1/in-list/MRR (needs data-prepare)
-cargo run --release --bin eval_session -- --lang-aware   # §12.10: cold vs. session accuracy
-make eval           # legacy single-language accuracy by split
-make eval-full      # legacy: bootstrap CIs and per-query latency
-make eval-errors    # legacy: oracle curves, error taxonomy, CER, collision bound
+make eval [SPLIT=valid|test]                               # §2.3's Nepali benchmark (`eval_langs`, needs data-prepare)
+make eval-session                                          # §12.10: cold vs. session accuracy
+make eval-stratified                                       # multi-strata interactive suite (native/inflected/English/homographs)
 ```
 
 Component ablations are switched at runtime; see §13.1.
@@ -148,9 +146,8 @@ model over orthographic syllables, a Kneser-Ney syllable language model, and a
 linear discriminative reranker. Inference is beam search plus dot products.
 There is no tensor library and no GPU. Runtime dependencies are the Rust
 standard library plus maintained crates (`serde`, `unicode-normalization`,
-`fst`, `smallvec`); developer tooling additionally uses `clap`, `rand` /
-`rand_chacha` and `unicode-segmentation` (evaluation harness) and `criterion`
-(benchmarks).
+`fst`, `rustc-hash`); developer tooling additionally uses `clap`, `rand` /
+`rand_chacha`, `bincode`, and `serde_json`.
 
 **Small enough to ship in a web page.** The desktop container measured
 24.44 MB in the retired eight-language edition (§2.3, historical). The
@@ -232,10 +229,26 @@ make train && make model
 make eval SPLIT=test          # or: make eval-session
 ```
 
-Re-measured 2026-10-11 on the shipped WASM container
-(`data/akshar_wasm.model`), same harness and split. The 60.35% baseline below
-was measured on the native container before the phonetic workstream landed; the
-two are not comparable and the shipped figure is the one to quote.
+### Current Nepali-only edition (2026-11-25, E1–E4)
+
+Measured with `eval_langs --ceiling 50 --lang-aware --threads 1` on the promoted unified container (`data/akshar.model`, 10.05 MB, 700k lexicon, `prune_lm --trigram-threshold 1e-4` before `calibrate_blend`), superseding the earlier 2026-10-11 (`60.35%` / `62.16%` / `80.20%` / `84.00%`) baseline:
+
+| Benchmark / Stratum | $n$ | Top-1 | Top-3 | In-List@8 | Reach@50 | MRR | Latency (1 thread) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`test.jsonl` Pooled** | **4,101** | **65.84%** | **79.83%** | **85.93%** | **91.00%** | **0.734** | **0.712–0.785 ms** mean (p95 `1.19–1.32`, p99 `1.68–1.82`) |
+| ↳ `AK-Freq` (native; lenient `86.67%`) | 2,108 | **84.72%** | 93.69% | **95.59%** | 96.58% | 0.893 | (IndicXlit ref: `80.2` / `+LM 86.6`) |
+| ↳ `AK-NEF` (named entity frequent) | 817 | **37.94%** | 58.02% | **69.16%** | 82.74% | 0.490 | — |
+| ↳ `AK-NEI` (named entity infrequent) | 1,176 | **51.36%** | 70.15% | **80.27%** | 86.73% | 0.618 | — |
+| **`valid.jsonl` Pooled** | **2,804** | **70.86%** | **89.16%** | **95.44%** | **97.50%** | **0.804** | **0.924 ms** mean (p95 `1.566`, p99 `2.069`) |
+| ↳ `IndicCorp` (running text) | 1,989 | **65.26%** | 86.98% | **95.07%** | 97.39% | 0.767 | — |
+| `eval_session --lang-aware` | 20,000 | **80.32%** cold | — | — | — | — | **98.17%** session overall |
+| `eval_stratified` (7 strata) | 173 | **80.35%** valid (`72.83%` strict) | — | **98.84%** | 98.84% | **0.885** | `97.69%` Popup@5; `1.04x` keystroke ratio |
+
+Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), and `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback).
+
+### Historical snapshot (2026-10-11, superseded by E1–E4 above)
+
+Re-measured 2026-10-11 on the then-shipped WASM container (`data/akshar_wasm.model`), retained for citation traceability. The 60.35% baseline below was measured on the native container before E1–E4 landed; both are superseded by the 65.76% / 85.88% / 90.95% results above.
 
 | Metric | WASM (shipped) | Native container |
 | :--- | ---: | ---: |
@@ -763,28 +776,18 @@ sum of edge weights plus the LM cost of its akshara sequence.
 
 ## Beam search
 
-The search is a **beam search** [Lowerre 1976], step-synchronous over aksharas. Each step expands every beam state
-across every edge available at its position, scores the extension, and keeps the
-best `beam_width` hypotheses (default 64, `AKSHAR_BEAM`).
+The search is a **beam search** [Lowerre 1976], step-synchronous over Roman byte positions. First, `decode_union` builds the forward lattice edges (`edges_by_pos`) and a backward admissible minimum-emission reachability array (`compute_backward_min_emit`) **once**, skipping any dead-end edge whose target position cannot reach the end of input. Each step extends every surviving beam state across reachable edges, scores the extension, and keeps the best `beam_width` distinct hypotheses (`DecoderConfig::default()` is 64; `ImeEngine` uses `DECODER_BEAM = 24`, overridable via `AKSHAR_BEAM`).
 
 A state carries its position, its previous two aksharas (the trigram context), the
-running `emit` and `lm` costs **separately**, a path hash, and an index into a
+running `emit` and `lm` costs **separately**, an akshara-sequence hash (`phash`), and an index into a
 persistent path arena. Extending a path is $O(1)$: one arena cell holding
 `(parent, akshara)`. Reconstruction walks parents backwards at the end.
 
-Three properties of this loop are deliberate and worth stating, because each
-looks like an oversight:
+Three properties of this loop are worth noting:
 
-**Distinct paths are not merged by state.** A conventional Viterbi beam would
-collapse hypotheses sharing `(pos, prev2, prev)` and keep the best. This decoder
-extracts *k-best paths*, not the 1-best path per state, so merging would destroy
-the diversity the reranker needs. An earlier version keyed a merge map on
-`(pos, prev2, prev, path_hash)`, which could only ever merge on a hash collision
---- it built and tore down a hash map every step to do nothing, and was removed.
+**Hypotheses with identical akshara sequences are Viterbi-recombined.** In `decode_detailed`, an initial linear-time selection (`select_nth_unstable_by` to `width * 4`) trims massive stacks, then `sort_unstable_by` + `dedup_by_key` on `(phash, score)` collapses alternative Roman chunk segmentations spelling the exact same akshara string—keeping the cheapest emission alignment—before a final `select_nth_unstable_by` trims to `width`. Distinct output spellings are never merged until completion.
 
-**Pruning uses `select_nth_unstable_by`, not a sort.** Keeping the best 64 of
-~5,000 hypotheses does not require ordering them; the beam's internal order is
-never read. This is $O(n)$ instead of $O(n \log n)$.
+**Pruning avoids sorting full stacks.** When a stack exceeds `width * 4` (`decode_detailed`), `select_nth_unstable_by` discards the tail in $O(n)$ before deduplicating the smaller survivor slice.
 
 **Arena cells are materialised only for survivors.** Hypotheses are generated
 into a lightweight `Cand` struct holding the parent index and its own akshara;
@@ -883,24 +886,18 @@ strips one of 34 known suffixes (`को`, `हरू`, `लाई`, `एको`
 has frequency $\ge 5$, returns $\log f(\text{stem}) + 3.5$. This gives unseen but
 well-formed inflections a frequency prior instead of zero.
 
-Features are standardised before scoring:
+Features are standardised before scoring (`DenseNorm::z`, clamped to `[-8.0, 8.0]`):
 
 $$
-\text{score}_{\text{dense}}(D) \;=\; \sum_{k=0}^{28} w_k \cdot \frac{\phi_k(D) - \mu_k}{\sigma_k}.
+\text{score}_{\text{dense}}(D) \;=\; \sum_{k=0}^{44} w_k \cdot \frac{\phi_k(D) - \mu_k}{\sigma_k}.
 $$
 
-**$\mu$ and $\sigma$ travel with the model**, in the v5 container. They used to be
-compiled-in constants that no training stage refreshed --- and since retraining
-the EM/LM shifts the `emit` and `lm` distributions (a 100k retrain moved `lm`
-from $\mu = 21.83, \sigma = 5.74$ to $24.64, 7.03$), the weights were being
-applied to differently-scaled inputs with nothing to detect it. Containers older
-than v5 fall back to the constants.
+**Weights (`w`), $\mu$, and $\sigma$ all travel inside the unified model container (`DENSE_DIM = 45`).** Compiled-in fallback arrays (`W_DENSE`, `MEAN_DENSE`, `STD_DENSE`) were removed in the unified E3 overhaul; if an older model lacks `dense_weights`, `reranker.rs` falls back to identity normalisation and zero dense weights (leaving the heuristic baseline in charge). Features `0..45` span length-normalized emission/LM scores, within-list margins, `log1p(freq)`, `akshara_per_roman`, `in_core_vocab`, matra profile, clean morphology (`morph_effective_log_freq`), phonetic `kappa_exact`/`kappa_edit_norm`/`colloquial_exact`, aligned `matra_fidelity` & `vowel_length_match`, `english_ortho_x_eng`, and 5 generator provenance flags.
 
 ## Sparse lexicalized features
 
-Seven templates are hashed into a $2^{20}$-slot table of `i8` weights --- the
-**hashing trick** [Weinberger et al. 2009], which trades hash collisions for a
-fixed memory budget over an unbounded feature space:
+Eight bounded-cardinality templates (`1..7` plus `11`: exact $\kappa$ indicator $\times$ final character) are hashed into a $2^{20}$-slot table of `i8` weights --- the
+**hashing trick** [Weinberger et al. 2009], occupying ~4.25% of table slots (`L2`-regularized and pruned below `0.02` before quantization):
 
 1. length-delta bucket (aksharas minus Roman characters)
 2. final akshara $\times$ final Roman character
@@ -909,49 +906,23 @@ fixed memory budget over an unbounded feature space:
 5. morphological suffix $\times$ Roman tail character
 6. final matra $\times$ final Roman character
 7. penultimate consonant $\times$ final matra
+11. exact $\kappa$ match indicator $\times$ final Devanagari character
 
 Weights are quantised to `i8` with the scale set from the 99.9th percentile of
-non-zero magnitudes and explicit clipping --- not from the single largest weight,
-which previously let one outlier compress every other weight into a handful of
-levels.
+non-zero magnitudes and explicit clipping --- not from the single largest weight.
 
 ## The blend
 
 $$
 \text{score}(D) \;=\; (1-\gamma)\cdot\bigl(-z(h(D))\bigr) \;+\; \gamma \cdot z\bigl(\text{score}_{\text{dense+sparse}}(D)\bigr),
-\qquad \gamma = 0.3,
+\qquad \gamma = 0.6 \text{ (calibrated in E3)},
 $$
 
-where $z(\cdot)$ standardises within the candidate list. $\gamma$ was tuned, and
-is worth understanding honestly:
-
-| $\gamma$ | meaning | `AK-Freq` top-1 |
-| ---: | :--- | ---: |
-| 0.0 | heuristic only, learned model unused | 81.02% |
-| **0.3** | **shipped** | **81.83%** |
-| 0.6 | | 81.31% |
-| 1.0 | learned model only | 76.47% |
-
-**The learned model used alone is 5.36pp worse than the three-parameter
-heuristic.** $\gamma = 0.3$ is not a cautious discount of a good model; it is the
-blend point at which a weak model stops doing damage.
-
-The cause is identified in §18.2: `W_DENSE` has never been retrained by this
-pipeline. It is a frozen constant, and the generator named in its header does
-not exist in the repository. Training more sparse capacity on top of misfitted
-dense weights was tested at 5x the data and did not help.
+where $z(\cdot)$ standardises within the candidate list. Historically, the 29-feature v1.2/v1.3 reranker (`W_DENSE` warm-start, `gamma = 0.3`) scored `76.47%` standalone vs `81.02%` heuristic on the legacy split; in E3 (`docs/experiments/2026-11-25-e3-unified-reranker.md`), balancing the 45-feature unified trainer eliminated dense-feature collinearity and sparse hash saturation, allowing `calibrate_blend` to move $\gamma$ from `0.0` (E2) to `0.6` (`+3.12pp` on `IndicCorp` valid).
 
 ## The cascade
 
-Full feature extraction --- akshara segmentation, matra scans, sparse hashing ---
-is far more expensive than the heuristic, and candidates the heuristic already
-ranks far down never reach the top of the final list. Only the top
-`AKSHAR_RERANK_DEPTH` (default 24) by heuristic rank are fully scored; the rest
-keep heuristic order below the scored block.
-
-Measured on `AK-Freq`: depth 24 gives 81.83/92.22, depth 50 (no cascade) gives
-81.69/92.22, depth 12 gives 81.78/92.41, depth 6 gives 81.31/91.98. The effect
-is within noise down to depth 12.
+Full feature extraction --- akshara segmentation, matra scans, phonetic fidelity, sparse hashing --- runs up to `AKSHAR_RERANK_DEPTH` (default **64** in `reranker.rs`, historically 24), keeping every unified multi-source candidate scored without cascade cutoff distortion.
 
 One subtlety is documented in the source: the synthetic scores given to unscored
 candidates participate in the $\gamma$ z-blend, so the blend weight moves
@@ -1113,28 +1084,13 @@ the **maximum** evidence per output string:
 
 | Source | Score | Notes |
 | :--- | :--- | :--- |
-| Decoder + reranker | $800{,}000 / (1 + \text{cost})$ | cost is the reranker margin below the best |
+| Unified cold-start pool (Decoder + `PhoneticKeyIndex` + Morphology + English G2P) | $800{,}000 / (1 + \text{cost})$ | **E3:** all cold-start sources are scored by Viterbi emission + KN LM + 45-feature reranker inside one pool; no Stage-6 post-hoc bands (`DENSE_DIM >= 45`) |
 | User-confirmed trie | $900{,}000 + \text{freq}$ | prefix match on learned words |
-| User fuzzy (SymSpell) | $50{,}000 - 12{,}000 \cdot d$ | distance-verified, learned words only |
-| Context re-rank | multiplicative | user bigrams |
+| User fuzzy (SymSpell) | $600{,}000 - 150{,}000 \cdot d$ | distance-verified, learned words only (D18 resolved; $450{,}000$ at $d=1$) |
+| Completions | $500{,}000 + \dots$ | prefix completions of user-learned words |
+| Context re-rank | multiplicative | user bigrams (`ContextModel`) |
 
-**This score space is the weakest part of the architecture, and this manual does
-not pretend otherwise.** The bands are hand-tuned `u64` constants compared
-against a hyperbolically squashed reranker score, and two of the three serious
-defects found in this system came from that design:
-
-* A corpus-wide fuzzy source scored at $850{,}000$ --- above the decoder band ---
-  so any fuzzy hit displaced the reranker's top-1. It cost **30.8pp** of native
-  top-1 and, when tested fairly, contributed no recall at any band. It was
-  removed.
-* The user fuzzy band, at $38{,}000$ for a distance-1 match, sits *below* the
-  decoder's eighth-ranked candidate (~250,000). A word the user has confirmed
-  cannot be recovered from a typo. The path is structurally unreachable
-  (defect D18, §11).
-
-The correct fix for both is not a better constant but a single log-linear score
-in which every source contributes a *feature* rather than occupying a band. That
-work is §12.
+**E3 eliminated the cold-start `u64` band cliff.** Previously, `PhoneticKeyIndex` (`380k–480k`), morphology (`350k`), and English G2P (`390k–570k`) sat in hardcoded `u64` bands rescued only by fragile Stage-6 tie-breakers. In the unified architecture (`collect_unified_candidates`, `engine.rs`), all five cold-start candidate sources enter one deduplicated pool ranked directly by the 45-feature log-linear reranker; only user-learned trie (`900k`), D18 user SymSpell (`600k - 150k*d`), and `COMPLETION_BASE = 500k` remain personal-adaptation layers above/below it. (Pre-E3 models with `< 45` dense weights keep legacy band compatibility.)
 
 ## Digits and punctuation
 
@@ -1153,23 +1109,15 @@ statistical path.
   re-ranking by preceding word.
 
 Learned state is separate from the model and persists via
-`src/persistence.rs` (desktop) or `export_state`/`import_state` (browser).
+`src/persistence.rs` (desktop) or `exportState`/`importState` (browser).
 
 ### How fuzzy matching actually behaves
 
 Two mechanisms remain, and they are different in kind:
 
-1. **Query-variant rewriting** (`src/core/normalizer.rs`) --- a Dijkstra search
-   over a small rewrite transducer (`ee`$\to$`ii`, `oo`$\to$`uu`, `w`$\to$`v`,
-   separator removal), each rule carrying a cost. Cold-start: needs no learning.
-   Measured contribution on the benchmark: **0.00pp**, because only the first
-   variant is ever decoded and the EM emissions already absorb these
-   alternations.
+1. **Query-variant rewriting + Collapsed Phonetic Index** (`src/core/normalizer.rs`, `src/core/phonetic_key.rs`) --- `expand_query_variants` rewrites Roman variations while `PhoneticKeyIndex` maps canonical + colloquial Devanagari projections (indexing words with `level >= 12` by default) to collapsed phonetic buckets. `E4` feeds `PhoneticKeyIndex` exact/1-edit fuzzy hits directly into the unified reranker and triggers at most 1 alt-variant `decode_union` fallback (`penalty <= 1`) when primary candidates `< 4` and `PhoneticKeyIndex` misses (**D25 resolved**: `saathee -> साथी`).
 2. **User SymSpell** --- symmetric-delete matching [Garbe] over confirmed words. Every
-   hit is verified with bounded Levenshtein distance before scoring, because a
-   delete-set intersection is a *necessary* condition only: lookup returns pairs
-   at true distances beyond the setting (defect D2 in the archive), and ours is
-   `MAX_EDIT_DISTANCE = 2` (`src/core/engine.rs:34`).
+   hit is verified with bounded Levenshtein distance before scoring (`MAX_EDIT_DISTANCE = 2`, `src/core/engine.rs:34`).
 
 Behaviour is pinned by `tests/fuzzy_behavior.rs`.
 
@@ -1592,21 +1540,16 @@ validation split exists and should be used for them.
 
 | Command | Reports |
 | :--- | :--- |
-| `make eval` | top-1/top-5 per stratum (single-language `AK-Freq`/`AK-NEI`/`AK-NEF` harness) |
-| `make eval-full` | bootstrap CIs, MRR, latency |
-| `make eval-ime` | plain-language report (correct-first-time, visible-in-top-5, keystrokes-saved) plus machine JSON at `docs/generated/eval.json` for regenerating every number in this manual |
-| `make eval-errors` | oracle curves, error taxonomy, CER, collision bound |
-| `make eval-sentences` | in-context word accuracy on held-out sentences (`--ctx-mode off\|oracle\|predicted`; needs `make ctx-model`) |
-| `make eval-langs [SPLIT=] [MODEL=] [JSON=]` | §2.3's table: per-language, per-stratum top-1/in-list/MRR, `--lang-aware`, `--ceiling`, lenient scoring |
-| `cargo run --release --bin eval_session -- [--draws N] [--lang-aware]` | §12.10: cold vs. learning-enabled session accuracy |
-| `make data-fetch` / `make data-prepare` | pinned, checksummed dataset download; `data/pairs/*.jsonl` build (§12.1) |
-| `make ablate` | per-component contribution |
-| `cargo test --release` | unit tests plus the accuracy regression guard |
+| `make eval [SPLIT=valid\|test] [MODEL=] [K=]` | top-1, top-3, in-list@8, MRR, lenient top-1, reach@50, and single/multi-thread latency (`eval_langs` over `data/pairs/$(SPLIT).jsonl`) |
+| `make eval-session [MODEL=]` | §12.10: cold vs. learning-enabled session accuracy (`eval_session`) |
+| `make eval-stratified [MODEL=]` | stratified 173-case multi-domain benchmark (Native, Agglutinative, Social Media, Curated/OOV English, Homographs, Time/Units/Acronyms) |
+| `make data-prepare [ASSUME_SOURCE=AK-Freq]` | build `data/pairs/{train,valid,test}.jsonl` from vendored Nepali splits (§12.1) |
+| `cargo test --release` | unit tests plus the accuracy and fuzzy-behavior regression guards |
 
 ## The accuracy regression guard
 
 `tests/accuracy_regression.rs` evaluates a 400-case `AK-Freq` sample on every
-`cargo test`, failing below 76% top-1 or 88% top-5.
+`cargo test`, failing below **78% top-1 or 88% top-5** (tightened from 56% / 66% after E1–E4 lifted the sample from ~60% to 84.25% / 95.25%).
 
 It exists because a **30.79pp regression once shipped through 92 green unit
 tests**. Every component was individually correct; their *composition* was
@@ -1726,9 +1669,14 @@ reproducible from the shipped binary rather than from patched builds.
 | `AKSHAR_NO_RERANK=1` | rank by raw decoder score, skipping the rerank stage |
 | `AKSHAR_GAMMA=<f>` | override the dense/heuristic blend |
 | `AKSHAR_NO_TRIGRAM=1` | force the LM to back off to bigrams |
-| `AKSHAR_NO_VARIANTS=1` | decode the raw query only |
-| `AKSHAR_BEAM=<n>` | beam width (default 64) |
-| `AKSHAR_RERANK_DEPTH=<n>` | cascade depth (default 24) |
+| `AKSHAR_NO_EOW=1` | suppress `</w>` end-of-word transitions in the LM |
+| `AKSHAR_NO_VARIANTS=1` | skip `expand_query_variants` (decode raw query only) |
+| `AKSHAR_NO_PHONETIC_KEY=1` | disable `PhoneticKeyIndex` and its lookup/morph paths |
+| `AKSHAR_NO_MULTI_KEY=1` | index canonical phonetic keys only (disable colloquial projections) |
+| `AKSHAR_NO_ENGLISH_CANDIDATES=1` | disable English loanword and code-mixed G2P candidates |
+| `AKSHAR_PHON_MIN_LEVEL=<u8>` | minimum lexicon level indexed into `PhoneticKeyIndex` (default 12) |
+| `AKSHAR_BEAM=<n>` | beam width override (engine default **24**; `DecoderConfig::default()` is 64) |
+| `AKSHAR_RERANK_DEPTH=<n>` | cascade depth override (default **64** in E4) |
 | `AKSHAR_CACHE_SIZE=<n>` | suggestion-cache size (default 256) |
 | `AKSHAR_DATA_DIR=<dir>` | model directory override (default: `data/`, then
 `~/.local/share/akshar-ime`, then `/usr/share/akshar-ime`) |
@@ -1955,85 +1903,76 @@ AksharIME.attach(document.querySelector('input'));
 The wrapper (`packages/engine-js/akshar-ime.js`) calls `createEngine(modelUrl, lexiconUrl,
 rerankerUrl)` from `packages/engine-wasm/pkg/akshar_ime.js` (raw factory
 `createEngineFromModelUrl` — see `src/wasm.rs`); its engine object exposes
-`getSuggestions`, `confirm`, `export_state`/`import_state`.
+`getSuggestions`, `confirm`, `exportState`/`importState`.
 
-The runnable playground (editor UI) ships from the separate private repo
-`sapienskid/akshar-playground` — self-contained (engine, wrapper and
-model bundled under `public/`, no CDN, no external requests), deployable to
-Cloudflare Workers or Pages. Sync flow: copy `packages/engine-js/`,
-`packages/engine-wasm/pkg/` and `data/akshar_wasm.model` into its `public/`
-tree (paths in that repo's README), commit, redeploy.
+For static web/extension hosting, bundle `packages/engine-js/`,
+`packages/engine-wasm/pkg/`, and a unified model (such as `data/akshar.model`
+or `data/akshar_wasm.model`, built with `make wasm`) and serve the `.model` file
+with compression (`Content-Encoding: br` or gzip) and a long immutable cache lifetime.
 
-Serve `akshar_wasm.model` with `Content-Encoding: br` and a long cache lifetime;
-it is 4.94 MB compressed and immutable.
+`WasmEngine::from_bytes(model, lexicon, weights)` accepts a unified `.model`
+container (or legacy `translit_model.bin`) and retains its `lexicon` parameter as
+an ignored no-op for API backwards compatibility. Pass `null`.
 
-`WasmEngine::from_bytes(model, lexicon, weights)` retains its `lexicon`
-parameter as an ignored no-op so existing callers keep working. Pass `null`.
-
-Browser latency has not been re-measured since 2026-09-06; the last figure was
-~3--7 ms per call, taken before the 4.3x decoder speed-up, so it should be
-expected to be substantially better.
+Single-thread desktop query latency after E4 is **0.718 ms mean** (`p50 0.661 ms`,
+`p99 1.660 ms`) on `test.jsonl`; WASM browser latency has not been re-profiled since E4.
 
 ## Offline tools
 
 | Binary | Purpose |
 | :--- | :--- |
-| `train` | full pipeline, writes the container |
-| `pack_model`, `repack_model` | assemble / re-encode a container |
-| `prune_lm`, `prune_model`, `quantize_model` | browser-profile compaction |
-| `build_wordfreq_text` | vocabulary from running text |
-| `romanize` | Devanagari $\to$ Roman with orthographic canonicalisation |
-| `probe_model` | inspect container sections, or decode one word |
-| `evaluate`, `evaluate_aksharantar`, `evaluate_sentences` | accuracy harnesses |
-| `analyze_errors` | oracle curves, taxonomy, collision bound |
-
-`src/fuzzy/grammar.rs` supports `romanize` and `evaluate_sentences` and is not
-part of the runtime engine.
+| `train` | full pipeline (EM + KN LM + 45-feature reranker), writes unified container |
+| `prepare_pairs` | build `data/pairs/{train,valid,test}.jsonl` from vendored splits |
+| `build_lexicon` | construct v8 FST `data/lexicon.bin` from corpus vocabulary |
+| `calibrate_blend` | tune dense/heuristic blend weight $\gamma$ on `valid.jsonl` |
+| `prune_lm` | Stolcke trigram LM pruning (`--trigram-threshold 1e-4` default in `Makefile`) |
+| `repack_model`, `quantize_model` | re-encode or quantize an existing unified container |
+| `probe_model` | inspect container sections (`--inspect`) or extract `lexicon.bin` |
+| `eval_langs`, `eval_session`, `eval_stratified` | accuracy, session-learning, and stratified multi-domain harnesses |
 
 \newpage
 
 # Source map
 
-15,773 lines of Rust (`find src -name '*.rs' | xargs wc -l`), plus
-`src/ibus_engine.c`. Runtime core first, then tooling. Counts re-measured
-2026-09-22; earlier editions of this table drifted and are not trusted (a
-standing risk this table cannot fix itself out of --- treat any copy of it
-older than its own date stamp the same way).
+16,582 lines of Rust (`wc -l src/*.rs src/core/*.rs src/fuzzy/*.rs src/bin/**/*.rs`), plus
+`src/ibus_engine.c` (381 lines) and `packages/engine-js/akshar-ime.js` (454 lines). Measured
+2026-11-25 against disk.
 
 | File | Lines | Role |
 | :--- | ---: | :--- |
-| `core/engine.rs` | 1339 | orchestration, candidate fusion, language selection, learning |
-| `core/em_trainer.rs` | 1049 | EM (scaled forward-backward), Kneser-Ney LM construction |
-| `core/reranker.rs` | 948 | dense + sparse features, `WordCounts`, language conditioning, blend, cascade |
+| `core/engine.rs` | 1,666 | orchestration, unified multi-source candidate pool, special tokens, user trie/learning |
+| `core/em_trainer.rs` | 1,254 | akshara phonetic DP seeding, scaled EM, Kneser-Ney LM construction |
+| `core/reranker.rs` | 1,042 | 45 dense features, $2^{20}$ sparse table, `WordCounts`, language conditioning, blend |
+| `core/english_phonetic.rs` | 904 | rule-based English grapheme-to-phoneme transduction & suffix stripping |
+| `core/decoder.rs` | 876 | shared lattice edges, backward dead-end pruning, Viterbi beam search, candidate scoring |
+| `core/english_loanword_upgrade.rs` | 872 | code-mixed English + Nepali clitics, acronyms, time/unit special-token bypass |
 | `core/codec.rs` | 819 | compact container encoding |
-| `core/unified.rs` | 712 | container layout, v1--v8 version dispatch |
-| `core/decoder.rs` | 657 | lattice beam search, `Dictionary` trait, both passes |
-| `fuzzy/grammar.rs` | 525 | orthographic canonicalisation (offline tools only) |
-| `wasm.rs` | 423 | WebAssembly bindings |
-| `core/translit_model.rs` | 406 | model access: emissions, LM lookups, backoff, end-of-word |
-| `core/lexicon.rs` | 333 | §8.6: the shared multi-language word-knowledge automaton |
-| `core/normalizer.rs` | 311 | query-variant rewriting |
-| `core/alignment.rs` | 250 | deterministic aligner used to seed EM |
+| `core/phonetic_key.rs` | 755 | Devanagari/Roman collapsed key projection, `PhoneticKeyIndex`, `matra_fidelity`, morph |
+| `core/unified.rs` | 714 | container layout, v1--v8 version dispatch |
+| `wasm.rs` | 451 | WebAssembly bindings (`exportState`/`importState`) |
+| `core/translit_model.rs` | 424 | O(1) chunk index, emission weights, LM lookups, backoff, end-of-word |
+| `core/lexicon.rs` | 333 | §8.6: shared Devanagari FST word-knowledge automaton |
+| `core/normalizer.rs` | 321 | query-variant rewriting |
+| `core/multi_key_generator.rs` | 273 | canonical & colloquial phonetic projections (schwa drop, homorganic nasals, aspiration) |
+| `core/alignment.rs` | 250 | deterministic aligner |
 | `core/akshara.rs` | 239 | akshara segmentation |
 | `core/trie.rs` | 210 | user-learned dictionary |
-| `core/context.rs` | 208 | user bigram re-ranking |
 | `c_api.rs` | 197 | C ABI for IBus |
-| `core/wordtrie.rs` | 109 | legacy single-corpus vocabulary trie (pre-v8 containers) |
-| `core/reranker_weights.rs` | 114 | compiled-in dense weight defaults |
-| `fuzzy/symspell.rs` | 113 | symmetric-delete index |
-| `core/mod.rs` | 101 | module map, ablation env-flag registry |
 | `learning.rs` | 123 | learning orchestration |
+| `fuzzy/symspell.rs` | 113 | symmetric-delete index (`fuzzy/mod.rs`: 2 lines) |
+| `core/wordtrie.rs` | 109 | legacy vocabulary trie (pre-v8 containers) |
+| `core/mod.rs` | 107 | module map, ablation env-flag registry |
 | `persistence.rs` | 79 | learned-state serialisation |
 | `core/holdout.rs` | 66 | held-out split helper (§12.1) |
-| `bin/train/train.rs` | 1169 | training pipeline, all 8 languages, lexicon-aware |
-| `bin/evaluate/*` | 3041 | `eval_langs.rs` (425), `eval_session.rs` (249, §12.10), `analyze_errors.rs`, `evaluate.rs`, `eval_ime.rs`, `evaluate_sentences.rs`, `tune_weights.rs`, `evaluate_aksharantar.rs` |
-| `bin/build/*` | 2193 | `prepare_pairs.rs` (246, §12.1), `build_lexicon.rs` (228, §8.6), `calibrate_blend.rs` (233), `prune_lm.rs` (165, §10.4), plus container/vocab tooling |
+| `core/context.rs` | 51 | user bigram re-ranking |
+| `core/types.rs` | 23 | shared learning/corpus types |
+| `core/reranker_weights.rs` | 22 | `DENSE_DIM = 45`, `HASH_SIZE`, heuristic weights (`LM_W`, `VOCAB_W`, `GAMMA`) |
+| `bin/train/train.rs` | 1,263 | full pipeline (`--smoke`, Phase 3 balanced unified trainer, Phase 4 lexicon-preserving prune) |
+| `bin/evaluate/*` | 1,531 | `eval_stratified.rs` (782), `eval_langs.rs` (500), `eval_session.rs` (249) |
+| `bin/build/*` | 1,480 | `prepare_pairs.rs` (319), `probe_model.rs` (257), `calibrate_blend.rs` (233), `quantize_model.rs` (183), `build_lexicon.rs` (170), `prune_lm.rs` (165), `repack_model.rs` (153) |
 
-Tests: `tests/accuracy_regression.rs`, `tests/fuzzy_behavior.rs`, plus 107
-module tests (`cargo test --release --lib`) as of this table. Diagnostics:
-`examples/profile_decode.rs`,
-`examples/ablate_paired.rs`, `examples/diag_reranker.rs`,
-`examples/diag_fuzzy.rs`.
+Tests: `tests/accuracy_regression.rs`, `tests/fuzzy_behavior.rs`, plus 118
+module tests (`cargo test --release --lib`).
 
 \newpage
 
@@ -2057,9 +1996,13 @@ method in `docs/experiments/`.
   bigram to textbook continuation count $N_{1+}(\bullet, b, c)$ via `bigram_cont_right`.
 * **End-of-word symbol `</w>` (Resolved, §6.5)**: Interned and appended to all
   training words during LM counting, closing trigram probability mass word-finally.
-* **W_DENSE trap / joint training (Resolved, §18.2)**: Unified model container
-  v6 now carries trained `dense_weights`. `train.rs` fits dense and sparse weights
-  jointly using sample-level gradient accumulation with warm-start from `W_DENSE`.
+* **W_DENSE trap / unified reranker (Resolved, §18.2, E3)**: Unified containers
+  carry all trained `dense_weights` (`DENSE_DIM = 45`), `dense_mean`, and `dense_std`
+  directly (compiled-in `W_DENSE`/`MEAN_DENSE`/`STD_DENSE` constants were removed).
+  In E3 (`docs/experiments/2026-11-25-e3-unified-reranker.md`), balancing attested/OOV
+  Phase-3 pairs, adding L2 regularization + alignment/phonetic/provenance features,
+  and removing saturating sparse templates raised `calibrate_blend` from `gamma = 0.0`
+  to `0.6` (`+3.12pp` on `IndicCorp` valid).
 
 **Defects resolved in the multi-language overhaul (Unreleased, this manual's
 own revision date).** The three below are why the reranker had never measured
@@ -2098,29 +2041,13 @@ wrong for a specific input class" shape:
   end_weight` (§6) now applies it in the decoder's completion step. +1.2pp
   macro native top-1 (Sanskrit +3.6pp) on the eight-language validation set.
 * **D25 --- the query normalizer expands variants the decoder never reads
-  (Open).** `normalizer::expand_query_variants` produces up to
-  `QUERY_VARIANT_LIMIT` (6) cost-ordered spellings per query, but
-  `engine.rs` decodes only `query_variants.first()` — the identity — on the
-  stated grounds that "the model's learned emissions already absorb v/w and
-  vowel-length spelling variants, so re-decoding soft variants is pure latency."
-  The expansion is therefore live only for the user-learned trie and the
-  user-fuzzy path (steps 3 and 4); every cold-start candidate comes from the
-  literal query. Measured consequence: `saathi` → `साथी` ✓ because its canonical
-  form *is* the identity, while `saathee` → `साथिए` ✗ because reaching साथी needs
-  two chained rewrites (`ee→ii`, then `aa→a`) and the result is variant #3.
-  This also makes the ~500 lines of normalizer machinery (§16) almost entirely
-  inert for cold start, which is consistent with that section's own finding
-  that query-variant rewriting contributes 0.00pp — the two observations are
-  probably the same fact seen twice.
-
-  Two candidate fixes, not yet chosen: decode the top-N variants and pay ~Nx
-  latency (the stated reason for not doing so), or fold the vowel-length
-  equivalences into the *tier table* so the single decode pass scores
-  `saathee` as equivalent to `saathi` at no extra cost. The second is the one
-  the current redesign points at anyway, since it replaces the bands with a
-  scored deviation term. Pinned by
-  `vowel_length_variants_need_no_learning` in `tests/fuzzy_behavior.rs`, which
-  deliberately asserts only the case that works today so the gap cannot widen.
+  (Resolved in E1–E4).** `saathee -> साथी` previously failed when only the
+  identity variant was decoded without unified phonetic retrieval. E1 enabled
+  multi-variant decoding, and E3–E4 moved vowel-length and colloquial equivalence
+  into `PhoneticKeyIndex` inside the 45-feature unified reranker with a
+  conditional alt-variant fallback (`alts_decoded <= 1` when primary `< 4` and
+  `PhoneticKeyIndex` misses). Pinned by `vowel_length_variants_need_no_learning`
+  in `tests/fuzzy_behavior.rs` (`sathi`, `saathi`, `saathee` all return `साथी`).
 * **D23 --- Sanskrit avagraha misclassified as phonetically emitting
   (Resolved).** U+093D (avagraha) and U+0900 (inverted chandrabindu) were
   segmented as their own akshara units, so the EM aligner tried to align them

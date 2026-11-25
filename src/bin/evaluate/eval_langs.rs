@@ -156,6 +156,12 @@ impl Stats {
     }
 }
 
+struct CaseEval {
+    outcome: Outcome,
+    elapsed_ns: u64,
+    top1: String,
+}
+
 fn load_engine(model: &Option<PathBuf>) -> Result<ImeEngine> {
     Ok(match model {
         Some(p) => ImeEngine::from_unified_file(p)
@@ -171,6 +177,7 @@ fn main() -> Result<()> {
     let mut langs: Option<Vec<String>> = None;
     let mut threads: usize = 4;
     let mut json_out: Option<PathBuf> = None;
+    let mut dump_preds: Option<PathBuf> = None;
     let mut ceiling: Option<usize> = None;
     let mut lang_aware = false;
     let mut args = std::env::args().skip(1);
@@ -183,10 +190,11 @@ fn main() -> Result<()> {
             "--langs" => langs = Some(val()?.split(',').map(str::to_string).collect()),
             "--threads" => threads = val()?.parse::<usize>()?.max(1),
             "--json" => json_out = Some(PathBuf::from(val()?)),
+            "--dump-preds" => dump_preds = Some(PathBuf::from(val()?)),
             "--ceiling" => ceiling = Some(val()?.parse()?),
             "--lang-aware" => lang_aware = true,
             "-h" | "--help" => {
-                println!("eval_langs [--dataset p] [--model p] [--k 8] [--langs a,b] [--threads 4] [--ceiling n] [--lang-aware] [--json p]");
+                println!("eval_langs [--dataset p] [--model p] [--k 8] [--langs a,b] [--threads 4] [--ceiling n] [--lang-aware] [--json p] [--dump-preds p]");
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument: {other}"),
@@ -215,12 +223,12 @@ fn main() -> Result<()> {
 
     // One engine per thread: the suggestion cache makes ImeEngine !Sync.
     let chunk = cases.len().div_ceil(threads).max(1);
-    let per_case: Vec<Outcome> = std::thread::scope(|s| -> Result<Vec<Outcome>> {
+    let per_case: Vec<CaseEval> = std::thread::scope(|s| -> Result<Vec<CaseEval>> {
         let handles: Vec<_> = cases
             .chunks(chunk)
             .map(|part| {
                 let model = model.clone();
-                s.spawn(move || -> Result<Vec<Outcome>> {
+                s.spawn(move || -> Result<Vec<CaseEval>> {
                     let mut engine = load_engine(&model)?;
                     Ok(part
                         .iter()
@@ -231,7 +239,10 @@ fn main() -> Result<()> {
                             let gold: String = c.native.nfc().collect();
                             let roman = c.roman.to_ascii_lowercase();
                             let is_gold = |d: &String| d.nfc().eq(gold.chars());
+                            let t0 = std::time::Instant::now();
                             let list = engine.get_suggestions(&roman, k);
+                            let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                            let top1 = list.first().map(|(d, _)| d.clone()).unwrap_or_default();
                             let rank = list.iter().position(|(d, _)| is_gold(d)).map(|p| p + 1);
                             let gold_key = lenient_key(&gold);
                             let lenient = list
@@ -245,30 +256,36 @@ fn main() -> Result<()> {
                                         .iter()
                                         .any(|(d, _)| is_gold(d))
                                 });
-                            (rank, reachable, lenient)
+                            CaseEval {
+                                outcome: (rank, reachable, lenient),
+                                elapsed_ns,
+                                top1,
+                            }
                         })
                         .collect())
                 })
             })
             .collect();
-        let mut all: Vec<Outcome> = Vec::with_capacity(cases.len());
+        let mut all: Vec<CaseEval> = Vec::with_capacity(cases.len());
         for h in handles {
             all.extend(h.join().map_err(|_| anyhow::anyhow!("worker panicked"))??);
         }
         Ok(all)
     })?;
 
+    let mut overall = Stats::default();
     let mut by_source: BTreeMap<(String, String), Stats> = BTreeMap::new();
     let mut by_stratum: BTreeMap<(String, &str), Stats> = BTreeMap::new();
-    for (c, outcome) in cases.iter().zip(&per_case) {
+    for (c, ev) in cases.iter().zip(&per_case) {
+        overall.add(ev.outcome);
         by_source
             .entry((c.lang.clone(), c.source.clone()))
             .or_default()
-            .add(*outcome);
+            .add(ev.outcome);
         by_stratum
             .entry((c.lang.clone(), stratum(&c.source)))
             .or_default()
-            .add(*outcome);
+            .add(ev.outcome);
     }
     let ceiling_col = |s: &Stats| match ceiling {
         Some(_) => format!(" {:>8.2}%", s.pct(s.reachable)),
@@ -386,6 +403,61 @@ fn main() -> Result<()> {
         );
     }
 
+    let mut latencies_ms: Vec<f64> = per_case
+        .iter()
+        .map(|ev| ev.elapsed_ns as f64 / 1_000_000.0)
+        .collect();
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let mean_ms = latencies_ms.iter().sum::<f64>() / latencies_ms.len().max(1) as f64;
+    let pct_ms = |q: f64| -> f64 {
+        if latencies_ms.is_empty() {
+            0.0
+        } else {
+            let idx = ((latencies_ms.len() - 1) as f64 * q).round() as usize;
+            latencies_ms[idx]
+        }
+    };
+    let p50_ms = pct_ms(0.50);
+    let p95_ms = pct_ms(0.95);
+    let p99_ms = pct_ms(0.99);
+    println!(
+        "\nOverall pooled (n={}): top1 {:.2}%  top3 {:.2}%  in-list {:.2}%  MRR {:.3}{}",
+        overall.n,
+        overall.pct(overall.top1),
+        overall.pct(overall.top3),
+        overall.pct(overall.in_list),
+        overall.mrr(),
+        if ceiling.is_some() {
+            format!(
+                "  in@{} {:.2}%",
+                ceiling.unwrap_or(0),
+                overall.pct(overall.reachable)
+            )
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "Latency: mean {:.3} ms  p50 {:.3} ms  p95 {:.3} ms  p99 {:.3} ms",
+        mean_ms, p50_ms, p95_ms, p99_ms
+    );
+
+    if let Some(p) = dump_preds {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&p)?);
+        for (c, ev) in cases.iter().zip(&per_case) {
+            let hit1 = usize::from(ev.outcome.0 == Some(1));
+            let hit8 = usize::from(ev.outcome.0.is_some());
+            let reach = usize::from(ev.outcome.1);
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                c.source, c.roman, c.native, ev.top1, hit1, hit8, reach
+            )?;
+        }
+        eprintln!("wrote preds {}", p.display());
+    }
+
     if let Some(p) = json_out {
         let doc = serde_json::json!({
             "dataset": dataset.display().to_string(),
@@ -394,6 +466,13 @@ fn main() -> Result<()> {
             "native_macro": strata_json["native"]["macro"],
             "native_pooled": strata_json["native"]["pooled"],
             "strata": strata_json,
+            "overall": overall.json(),
+            "latency_ms": {
+                "mean": mean_ms,
+                "p50": p50_ms,
+                "p95": p95_ms,
+                "p99": p99_ms,
+            },
         });
         std::fs::write(&p, serde_json::to_string_pretty(&doc)?)?;
         eprintln!("wrote {}", p.display());

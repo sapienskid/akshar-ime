@@ -300,11 +300,11 @@ export function init_panic_hook() {
 }
 
 function __wbg_adapter_24(arg0, arg1, arg2) {
-    wasm.closure93_externref_shim(arg0, arg1, arg2);
+    wasm.closure94_externref_shim(arg0, arg1, arg2);
 }
 
 function __wbg_adapter_86(arg0, arg1, arg2, arg3) {
-    wasm.closure117_externref_shim(arg0, arg1, arg2, arg3);
+    wasm.closure118_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -335,13 +335,11 @@ export class WasmEngine {
     /**
      * Create an engine from raw bytes already fetched in JS.
      *
-     * `model_bytes` is the `translit_model.bin` file as Uint8Array.
-     * `lexicon_bytes` is accepted and IGNORED. The corpus lexicon was removed
-     * in v1.1.0 (it measured 0.00pp on every split and was dead by
-     * construction on the unified-container path); the parameter is retained
-     * so existing `createEngine(model, lexicon, weights)` callers keep
-     * working. Pass `null`.
-     * `reranker_json` may be null/undefined for default weights.
+     * `model_bytes` is the unified `akshar.model` container (carrying the translit
+     * model, reranker weights, and v8 embedded lexicon) or a legacy `translit_model.bin`.
+     * `lexicon_bytes` is accepted for backwards API compatibility with older
+     * `createEngine(model, lexicon, weights)` callers and ignored (pass `null`).
+     * `reranker_json` may be null/undefined for model-embedded weights.
      * @param {Uint8Array} model_bytes
      * @param {Uint8Array | null} [lexicon_bytes]
      * @param {string | null} [reranker_json]
@@ -740,8 +738,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper520 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_24);
+    imports.wbg.__wbindgen_closure_wrapper538 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_24);
         return ret;
     };
     imports.wbg.__wbindgen_debug_string = function(arg0, arg1) {

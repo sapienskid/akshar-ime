@@ -2,7 +2,9 @@ Below is the complete research synthesis, mathematical framework, diagnostic bre
 
 ---
 
-# 1. The Mathematical & Empirical Reality (Where We Stand)
+> **Status (2026-11-25, E1–E4 Completed):** Multi-source union, 45-feature unified log-linear fusion (`gamma = 0.6`), akshara-level phonetic EM DP, KN normalization fixes, D25 resolution, and decoder dead-end pruning / shared lattice optimization have landed. Held-out `test.jsonl` (n=4,101) moved from `62.03%` (`v1.3.0` baseline; historical pre-E1 `60.42%`) to **`65.84%`** pooled top-1 (**`85.93%` in-list@8**, **`91.00%` reach@50**, **`84.72%` strict / `86.67%` lenient `AK-Freq`**), `valid.jsonl` (n=2,804) to **`70.86%`** pooled top-1 (**`95.44%` in-list@8**), and single-thread latency to **`~0.71–0.79 ms`** in a `10.05 MB` container. See `docs/experiments/2026-11-25-e1..e4*.md`. Below is the original design specification preserved for reference.
+
+# 1. The Mathematical & Empirical Reality (Original Baseline)
 
 From our baseline measurements on the held-out 4,101 benchmark cases ([`tests/accuracy_regression.rs`](file:///run/media/sapiens/Development/Fundaments/akshar-ime/tests/accuracy_regression.rs), [`docs/experiments/2026-10-04-canonical-key-retrieval-ceiling.md`](file:///run/media/sapiens/Development/Fundaments/akshar-ime/docs/experiments/2026-10-04-canonical-key-retrieval-ceiling.md)):
 

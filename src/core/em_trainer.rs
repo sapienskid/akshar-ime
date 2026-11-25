@@ -17,7 +17,6 @@
 // fresh transliterations.
 
 use crate::core::akshara::segment;
-use crate::core::alignment::align_emissive;
 use crate::core::translit_model::{
     pack_chunk, pack_chunk_bytes, unpack_chunk, TranslitModel, MAX_CHUNK,
 };
@@ -59,6 +58,9 @@ impl Default for TrainerConfig {
 pub struct Trainer {
     akshara_map: HashMap<String, u32>,
     akshara_list: Vec<String>,
+    /// Precomputed `(canonical_roman_bytes, collapsed_roman_bytes)` per akshara id
+    /// for akshara-level phonetic Viterbi seeding (eliminates codepoint-level halanta desync).
+    akshara_phonetic: Vec<(Vec<u8>, Vec<u8>)>,
     pairs: Vec<Pair>,
     limit: Option<usize>,
 
@@ -103,6 +105,7 @@ impl Trainer {
         Self {
             akshara_map: HashMap::new(),
             akshara_list: Vec::new(),
+            akshara_phonetic: Vec::new(),
             pairs: Vec::new(),
             limit: None,
             seed_counts: Vec::new(),
@@ -137,6 +140,18 @@ impl Trainer {
         }
         let id = self.akshara_list.len() as u32;
         self.akshara_list.push(akshara.to_string());
+        let canon = if akshara == crate::core::translit_model::END_OF_WORD {
+            String::new()
+        } else {
+            crate::core::phonetic_key::project_devanagari(akshara)
+        };
+        let col = if canon.is_empty() {
+            String::new()
+        } else {
+            crate::core::phonetic_key::collapse_key(&canon)
+        };
+        self.akshara_phonetic
+            .push((canon.into_bytes(), col.into_bytes()));
         self.akshara_map.insert(akshara.to_string(), id);
         self.seed_counts.push(HashMap::new());
         self.emission.push(HashMap::new());
@@ -269,32 +284,25 @@ impl Trainer {
             }
         }
 
-        // Seed the emission counts from the codepoint aligner, grouped by akshara.
-        // Bare-consonant aksharas also get their inherent-schwa variant (`s` + "a")
-        // and schwa-dropped variant (drop a trailing "a") so EM can discover the
-        // medial-schwa convention (e.g. "cha" -> च).
-        let aligned = align_emissive(roman, dev);
-        let mut p = 0usize;
-        for &a in &aks {
-            let aks_str = self.akshara_list[a as usize].clone();
-            let aks_len = aks_str.chars().count();
-            let mut chunk = String::with_capacity(2);
-            for _ in 0..aks_len {
-                if let Some(pair) = aligned.get(p) {
-                    chunk.push_str(&pair.roman);
-                    p += 1;
-                }
-            }
-            if !chunk.is_empty() && chunk.len() <= MAX_CHUNK {
-                self.seed_chunk(a, &chunk);
-                if is_bare_consonant(&aks_str) {
+        // Seed emission counts directly at the akshara level using phonetic Viterbi DP.
+        // Unlike codepoint alignment (`align_emissive`), this cannot desynchronize
+        // trailing aksharas when virama (`्`) or conjuncts compress the Roman span.
+        let rbytes = roman.as_bytes();
+        let aligned_spans = align_aksharas_dp(rbytes, &aks, &self.akshara_phonetic);
+        for &(a, start, end) in &aligned_spans {
+            if end > start && end - start <= MAX_CHUNK {
+                let chunk = &roman[start..end];
+                self.seed_chunk(a, chunk, weight);
+                let aks_str = &self.akshara_list[a as usize];
+                if is_bare_consonant(aks_str) {
                     if chunk.len() < MAX_CHUNK {
-                        let mut with_a = chunk.clone();
+                        let mut with_a = String::with_capacity(chunk.len() + 1);
+                        with_a.push_str(chunk);
                         with_a.push('a');
-                        self.seed_chunk(a, &with_a);
+                        self.seed_chunk(a, &with_a, weight * 0.15);
                     }
                     if chunk.ends_with('a') && chunk.len() > 1 {
-                        self.seed_chunk(a, &chunk[..chunk.len() - 1]);
+                        self.seed_chunk(a, &chunk[..chunk.len() - 1], weight * 0.15);
                     }
                 }
             }
@@ -317,11 +325,11 @@ impl Trainer {
         self.ingested += 1;
     }
 
-    fn seed_chunk(&mut self, a: u32, chunk: &str) {
+    fn seed_chunk(&mut self, a: u32, chunk: &str, weight: f64) {
         let key = pack_chunk(chunk);
-        *self.seed_counts[a as usize].entry(key).or_insert(0.0) += 1.0;
-        *self.chunk_unigram.entry(key).or_insert(0.0) += 1.0;
-        self.total_chunk_obs += 1.0;
+        *self.seed_counts[a as usize].entry(key).or_insert(0.0) += weight;
+        *self.chunk_unigram.entry(key).or_insert(0.0) += weight;
+        self.total_chunk_obs += weight;
     }
 
     /// Finalise: initialise emissions, run EM, build the akshara LM, serialise-ready model.
@@ -374,11 +382,32 @@ impl Trainer {
                 if counts.is_empty() {
                     continue;
                 }
-                let total: f64 = counts.values().sum();
-                let mut em: HashMap<u32, f64> = HashMap::with_capacity(counts.len());
+                let total: f64 = counts.values().sum::<f64>().max(1e-12);
+                let mut em: HashMap<u32, f64> = HashMap::with_capacity(counts.len() + 3);
                 for (k, c) in counts {
                     // Floor small counts so the first E-step isn't degenerate.
                     em.insert(k, (c / total).max(1e-4));
+                }
+                // Ensure canonical & colloquial phonetic realizations of the akshara
+                // stay in EM support so forward-backward can shift probability mass
+                // onto valid spellings missed by initial seeding.
+                let aks_str = &self.akshara_list[a];
+                if aks_str != crate::core::translit_model::END_OF_WORD {
+                    let canon = crate::core::phonetic_key::project_devanagari(aks_str);
+                    if !canon.is_empty()
+                        && canon.len() <= MAX_CHUNK
+                        && canon.bytes().all(|b| b.is_ascii_lowercase())
+                    {
+                        em.entry(pack_chunk(&canon)).or_insert(1e-4);
+                    }
+                    for mk in crate::core::multi_key_generator::project_colloquial_keys(aks_str) {
+                        if !mk.is_empty()
+                            && mk.len() <= MAX_CHUNK
+                            && mk.bytes().all(|b| b.is_ascii_lowercase())
+                        {
+                            em.entry(pack_chunk(&mk)).or_insert(1e-4);
+                        }
+                    }
                 }
                 self.emission[a] = em;
             }
@@ -445,6 +474,7 @@ impl Trainer {
 
     fn discount_for(cnt: u64, d1: f64, d2: f64, d3: f64) -> f64 {
         match cnt {
+            0 => 0.0,
             1 => d1,
             2 => d2,
             _ => d3,
@@ -477,17 +507,22 @@ impl Trainer {
                 backoff[a] = 0.0;
                 continue;
             };
-            let total: u64 = list.iter().map(|(_, c)| c).sum();
+            let total_u64: u64 = list.iter().map(|(_, c)| c).sum();
+            if total_u64 == 0 {
+                backoff[a] = 0.0;
+                continue;
+            }
+            let total = total_u64 as f64;
             let disc_sum: f64 = list
                 .iter()
                 .map(|(_, c)| Self::discount_for(*c, d1_bi, d2_bi, d3_bi))
                 .sum();
-            let lambda = disc_sum / total as f64;
+            let lambda = (disc_sum / total).clamp(1e-15, 1.0);
             backoff[a] = (-lambda.ln()) as f32;
             let mut v = Vec::with_capacity(list.len());
             for &(c, cnt) in list {
                 let d = Self::discount_for(cnt, d1_bi, d2_bi, d3_bi);
-                let disc = (cnt as f64 - d).max(0.0) / total as f64;
+                let disc = (cnt as f64 - d).max(0.0) / total;
                 let p_kn_c = (-unigram_kn[c as usize] as f64).exp();
                 let p = disc + lambda * p_kn_c;
                 let w = if p > 0.0 { -p.ln() } else { 50.0 };
@@ -531,30 +566,40 @@ impl Trainer {
             Self::modified_discounts(&HashMap::new(), Some(&self.trigram_counts));
         eprintln!("  [lm] trigram discounts: d1={d1_tri:.4} d2={d2_tri:.4} d3={d3_tri:.4}");
 
-        // Total continuation mass per middle akshara b: Σ_c N1+(•,b,c).
-        // This is the denominator for P_cont(c | b) and is already maintained
-        // in `self.total_bigram_cont[b]`.
+        // Total continuation mass per middle akshara b: Σ_c N1+(•,b,c), and distinct
+        // continuation successors per b so smoothed P_cont sums to <= 1.0 properly.
         let cont_total = &self.total_bigram_cont;
+        let mut cont_distinct = vec![0u64; n];
+        for &(b, _) in self.bigram_cont_right.keys() {
+            if let Some(d) = cont_distinct.get_mut(b as usize) {
+                *d += 1;
+            }
+        }
 
         for &(a, b) in &ctxs {
             let list = &by_ctx[&(a, b)];
-            let c_ab = self.bigram_counts.get(&(a, b)).copied().unwrap_or(1) as f64;
+            let c_ab_u64 = self.bigram_counts.get(&(a, b)).copied().unwrap_or(0);
+            if c_ab_u64 == 0 {
+                continue;
+            }
+            let c_ab = c_ab_u64 as f64;
             let disc_sum: f64 = list
                 .iter()
                 .map(|(_, c)| Self::discount_for(*c, d1_tri, d2_tri, d3_tri))
                 .sum();
-            let lambda = disc_sum / c_ab;
-            trigram_backoff.push((-lambda.max(1e-15).ln()) as f32);
+            let lambda = (disc_sum / c_ab).clamp(1e-15, 1.0);
+            trigram_backoff.push((-lambda.ln()) as f32);
             let denom_b = cont_total.get(b as usize).copied().unwrap_or(0) as f64;
+            let dist_b = cont_distinct.get(b as usize).copied().unwrap_or(1).max(1) as f64;
             let mut v = Vec::with_capacity(list.len());
             for &(c, cnt) in list {
                 let d = Self::discount_for(cnt, d1_tri, d2_tri, d3_tri);
                 let disc = (cnt as f64 - d).max(0.0) / c_ab;
-                // Correct KN lower-order: continuation probability P_cont(c | b).
+                // Correct normalized KN lower-order: continuation probability P_cont(c | b).
                 let n1_bc = self.bigram_cont_right.get(&(b, c)).copied().unwrap_or(0) as f64;
                 let p_cont = if denom_b > 0.0 {
-                    // Floor at 0.5 / denom so no seen (b,c) pair gets zero mass.
-                    (n1_bc + 0.5) / (denom_b + 0.5)
+                    let smooth = 0.5 / dist_b;
+                    (n1_bc + smooth) / (denom_b + 0.5)
                 } else {
                     // b never appears as a middle element; fall back to KN unigram.
                     (-model.unigram_kn.get(c as usize).copied().unwrap_or(12.0) as f64).exp()
@@ -633,7 +678,11 @@ impl Trainer {
                 continue;
             }
             let total: f64 = counts_a.values().sum();
-            let denom = total + alpha;
+            let prior_mass: f64 = counts_a
+                .keys()
+                .map(|k| self.chunk_unigram.get(k).copied().unwrap_or(0.0) / total_chunk)
+                .sum();
+            let denom = (total + alpha * prior_mass).max(1e-12);
             let mut new_em: HashMap<u32, f64> = HashMap::with_capacity(counts_a.len());
             for (k, c) in counts_a {
                 let prior = self.chunk_unigram.get(k).copied().unwrap_or(0.0) / total_chunk;
@@ -784,6 +833,162 @@ impl Default for Trainer {
 }
 
 impl Trainer {}
+
+fn collapse_bytes_stack(input: &[u8], out: &mut [u8; 8]) -> usize {
+    let mut tmp = [0u8; 8];
+    let mut tlen = 0usize;
+    let n = input.len();
+    let mut i = 0usize;
+    while i < n && tlen < 8 {
+        if i + 3 <= n && &input[i..i + 3] == b"shh" {
+            tmp[tlen] = b's';
+            tlen += 1;
+            i += 3;
+            continue;
+        }
+        if i + 3 <= n && &input[i..i + 3] == b"chh" && tlen + 2 <= 8 {
+            tmp[tlen] = b'c';
+            tmp[tlen + 1] = b'h';
+            tlen += 2;
+            i += 3;
+            continue;
+        }
+        if i + 2 <= n {
+            let two = &input[i..i + 2];
+            let rep: Option<&[u8]> = match two {
+                b"sh" => Some(b"s"),
+                b"ny" => Some(b"n"),
+                b"ee" | b"ii" => Some(b"i"),
+                b"oo" | b"uu" => Some(b"u"),
+                b"aa" => Some(b"a"),
+                b"ae" => Some(b"ai"),
+                b"ou" => Some(b"au"),
+                _ => None,
+            };
+            if let Some(r) = rep {
+                if tlen + r.len() <= 8 {
+                    tmp[tlen..tlen + r.len()].copy_from_slice(r);
+                    tlen += r.len();
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let b = input[i].to_ascii_lowercase();
+        tmp[tlen] = match b {
+            b'w' | b'b' => b'v',
+            _ => b,
+        };
+        tlen += 1;
+        i += 1;
+    }
+    let mut olen = 0usize;
+    let mut prev = 0u8;
+    for &c in &tmp[..tlen] {
+        if c == prev && !matches!(c, b'a' | b'e' | b'i' | b'o' | b'u') {
+            continue;
+        }
+        out[olen] = c;
+        olen += 1;
+        prev = c;
+    }
+    olen
+}
+
+fn edit_dist_small(a: &[u8], b: &[u8]) -> u8 {
+    let la = a.len().min(8);
+    let lb = b.len().min(8);
+    let mut prev = [0u8; 9];
+    let mut curr = [0u8; 9];
+    for (j, slot) in prev.iter_mut().enumerate().take(lb + 1) {
+        *slot = j as u8;
+    }
+    for i in 1..=la {
+        curr[0] = i as u8;
+        for j in 1..=lb {
+            let cost = u8::from(a[i - 1] != b[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        prev[..=lb].copy_from_slice(&curr[..=lb]);
+    }
+    prev[lb]
+}
+
+fn akshara_chunk_cost(chunk: &[u8], aks_canon: &[u8], aks_col: &[u8]) -> f32 {
+    if chunk == aks_canon {
+        return -0.20;
+    }
+    if aks_canon.ends_with(b"a")
+        && aks_canon.len() > 1
+        && chunk == &aks_canon[..aks_canon.len() - 1]
+    {
+        return -0.10;
+    }
+    let mut col_buf = [0u8; 8];
+    let col_len = collapse_bytes_stack(chunk, &mut col_buf);
+    let ccol = &col_buf[..col_len];
+    if ccol == aks_col {
+        return 0.12;
+    }
+    if aks_col.ends_with(b"a") && aks_col.len() > 1 && ccol == &aks_col[..aks_col.len() - 1] {
+        return 0.22;
+    }
+    edit_dist_small(ccol, aks_col) as f32 * 0.90 + 0.50
+}
+
+/// Align `roman` (`m <= 24`) directly to aksharas `aks` (`n <= 12`) via
+/// stack-allocated phonetic Viterbi DP. Returns `(akshara_id, start, end)` spans.
+fn align_aksharas_dp(
+    roman: &[u8],
+    aks: &[u32],
+    akshara_phonetic: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(u32, usize, usize)> {
+    let m = roman.len().min(24);
+    let n = aks.len().min(12);
+    const STRIDE: usize = 25;
+    let mut dp = [1e9f32; 13 * STRIDE];
+    let mut bp = [255u8; 13 * STRIDE];
+    dp[0] = 0.0;
+
+    for j in 1..=n {
+        let a = aks[j - 1];
+        let (canon, col) = &akshara_phonetic[a as usize];
+        let row_off = j * STRIDE;
+        let prev_off = (j - 1) * STRIDE;
+        for i in 0..=m {
+            let mut best = dp[prev_off + i] + 3.5; // fallback l=0 skip
+            let mut best_l = 0u8;
+            let maxl = MAX_CHUNK.min(i);
+            for l in 1..=maxl {
+                let prev_cost = dp[prev_off + i - l];
+                if prev_cost >= 1e8 {
+                    continue;
+                }
+                let c = prev_cost + akshara_chunk_cost(&roman[i - l..i], canon, col);
+                if c < best {
+                    best = c;
+                    best_l = l as u8;
+                }
+            }
+            dp[row_off + i] = best;
+            bp[row_off + i] = best_l;
+        }
+    }
+
+    let mut spans = Vec::with_capacity(n);
+    let mut cur_i = m;
+    for j in (1..=n).rev() {
+        let l = bp[j * STRIDE + cur_i] as usize;
+        if l == 255 || l > cur_i {
+            break;
+        }
+        let start = cur_i - l;
+        spans.push((aks[j - 1], start, cur_i));
+        cur_i = start;
+    }
+    spans.reverse();
+    spans
+}
 
 /// A bare-consonant akshara carries an inherent schwa that roman spellings may
 /// write as a trailing "a" or drop.  Such aksharas end in a consonant or halanta

@@ -12,7 +12,10 @@ fn is_consonant(c: char) -> bool {
 }
 
 fn is_matra(c: char) -> bool {
-    matches!(c, '\u{093E}'..='\u{094C}')
+    matches!(
+        c,
+        '\u{093E}'..='\u{0945}' | '\u{0947}' | '\u{0948}' | '\u{0949}' | '\u{094B}' | '\u{094C}'
+    )
 }
 
 fn is_independent_vowel(c: char) -> bool {
@@ -66,9 +69,9 @@ fn matra_str(c: char) -> &'static str {
         'ु' => "u",
         'ू' => "uu",
         'ृ' => "ri",
-        'े' => "e",
+        'े' | 'ॅ' => "e",
         'ै' => "ai",
-        'ो' => "o",
+        'ो' | 'ॉ' => "o",
         'ौ' => "au",
         _ => "",
     }
@@ -144,23 +147,29 @@ pub fn project_devanagari(word: &str) -> String {
             let base = consonant_str(c);
             out.push_str(base);
 
-            let next = chars.get(i + 1).copied();
+            // Step past optional nukta (U+093C) before checking halanta or matra.
+            let next_idx = if chars.get(i + 1) == Some(&'\u{093C}') {
+                i + 2
+            } else {
+                i + 1
+            };
+            let next = chars.get(next_idx).copied();
             match next {
                 Some('\u{094D}') => {
                     // Halanta / virama: suppresses inherent vowel
-                    i += 2;
+                    i = next_idx + 1;
                     continue;
                 }
                 Some(m) if is_matra(m) => {
                     out.push_str(matra_str(m));
-                    i += 2;
+                    i = next_idx + 1;
                     continue;
                 }
                 _ => {
                     let is_preceded_by_halanta = i > 0 && chars[i - 1] == '\u{094D}';
-                    let is_word_final = (i + 1 == n
-                        || (i + 2 == n
-                            && matches!(chars[i + 1], '\u{0902}' | '\u{0901}' | '\u{0903}')))
+                    let is_word_final = (next_idx == n
+                        || (next_idx + 1 == n
+                            && matches!(chars[next_idx], '\u{0902}' | '\u{0901}' | '\u{0903}')))
                         && !is_preceded_by_halanta;
                     if is_word_final && consonant_count > 1 {
                         // Drop final schwa in multisyllabic simple consonants (घर -> ghar)
@@ -168,7 +177,7 @@ pub fn project_devanagari(word: &str) -> String {
                         // Keep inherent schwa on monosyllables, medially, and conjunct codas (नमस्ते -> namaste, वृद्ध -> vriddha)
                         out.push('a');
                     }
-                    i += 1;
+                    i = next_idx;
                     continue;
                 }
             }
@@ -193,66 +202,71 @@ pub fn project_devanagari(word: &str) -> String {
 
 /// Collapse a Roman string into a canonical phonetic key (kappa).
 pub fn collapse_key(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    let n = chars.len();
+    // Only ASCII letters/digits participate in phonetic folding; iterating bytes
+    // guarantees O(n) char-boundary safety even if non-ASCII UTF-8 is passed.
+    let bytes: Vec<u8> = input
+        .bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .filter(|b| b.is_ascii_alphanumeric())
+        .collect();
+    let n = bytes.len();
     let mut out = String::with_capacity(n);
 
     let mut i = 0;
     while i < n {
-        if i + 3 <= n && &lower[i..i + 3] == "shh" {
+        if i + 3 <= n && &bytes[i..i + 3] == b"shh" {
             out.push('s');
             i += 3;
             continue;
         }
-        if i + 3 <= n && &lower[i..i + 3] == "chh" {
+        if i + 3 <= n && &bytes[i..i + 3] == b"chh" {
             out.push_str("ch");
             i += 3;
             continue;
         }
         if i + 2 <= n {
-            match &lower[i..i + 2] {
-                "sh" => {
+            match &bytes[i..i + 2] {
+                b"sh" => {
                     out.push('s');
                     i += 2;
                     continue;
                 }
-                "th" => {
+                b"th" => {
                     out.push_str("th");
                     i += 2;
                     continue;
                 }
-                "dh" => {
+                b"dh" => {
                     out.push_str("dh");
                     i += 2;
                     continue;
                 }
-                "ng" | "ny" => {
+                b"ny" => {
                     out.push('n');
                     i += 2;
                     continue;
                 }
-                "ee" | "ii" => {
+                b"ee" | b"ii" => {
                     out.push('i');
                     i += 2;
                     continue;
                 }
-                "oo" | "uu" => {
+                b"oo" | b"uu" => {
                     out.push('u');
                     i += 2;
                     continue;
                 }
-                "aa" => {
+                b"aa" => {
                     out.push('a');
                     i += 2;
                     continue;
                 }
-                "ai" | "ae" => {
+                b"ai" | b"ae" => {
                     out.push_str("ai");
                     i += 2;
                     continue;
                 }
-                "au" | "ou" => {
+                b"au" | b"ou" => {
                     out.push_str("au");
                     i += 2;
                     continue;
@@ -261,11 +275,10 @@ pub fn collapse_key(input: &str) -> String {
             }
         }
 
-        let c = chars[i];
+        let c = bytes[i] as char;
         match c {
             'w' | 'b' => out.push('v'),
-            _ if c.is_ascii_alphanumeric() => out.push(c),
-            _ => {}
+            _ => out.push(c),
         }
         i += 1;
     }
@@ -314,6 +327,22 @@ impl PhoneticKeyIndex {
         entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
         min_level: u8,
     ) -> Self {
+        #[inline]
+        fn insert_bounded(bucket: &mut Vec<(String, u8)>, w: &str, lvl: u8) {
+            const CAP: usize = 16;
+            if bucket.len() < CAP {
+                bucket.push((w.to_string(), lvl));
+                return;
+            }
+            if let Some((min_idx, &(_, min_lvl))) =
+                bucket.iter().enumerate().min_by_key(|&(_, x)| x.1)
+            {
+                if lvl > min_lvl {
+                    bucket[min_idx] = (w.to_string(), lvl);
+                }
+            }
+        }
+
         let mut map: rustc_hash::FxHashMap<String, Vec<(String, u8)>> =
             rustc_hash::FxHashMap::default();
         for (w, lv) in entries {
@@ -321,29 +350,36 @@ impl PhoneticKeyIndex {
             if max_lvl < min_level {
                 continue;
             }
+            let mut seen_word_keys = [String::new(), String::new(), String::new(), String::new()];
+            let mut seen_len = 0usize;
             let k = devanagari_to_collapsed_key(w);
             if !k.is_empty() {
-                map.entry(k.clone())
-                    .or_default()
-                    .push((w.to_string(), max_lvl));
+                seen_word_keys[seen_len] = k.clone();
+                seen_len += 1;
+                insert_bounded(map.entry(k).or_default(), w, max_lvl);
             }
             if !crate::core::ablation::no_multi_key() {
-                for mk in crate::core::multi_key_generator::project_multi_keys(w) {
+                for mk in crate::core::multi_key_generator::project_colloquial_keys(w) {
                     let mk_collapsed = collapse_key(&mk);
-                    if !mk_collapsed.is_empty() && mk_collapsed != k {
-                        map.entry(mk_collapsed)
-                            .or_default()
-                            .push((w.to_string(), max_lvl));
+                    if !mk_collapsed.is_empty()
+                        && !seen_word_keys[..seen_len]
+                            .iter()
+                            .any(|s| s == &mk_collapsed)
+                    {
+                        if seen_len < seen_word_keys.len() {
+                            seen_word_keys[seen_len] = mk_collapsed.clone();
+                            seen_len += 1;
+                        }
+                        insert_bounded(map.entry(mk_collapsed).or_default(), w, max_lvl);
                     }
                 }
             }
         }
 
         let mut exact: rustc_hash::FxHashMap<String, Vec<String>> =
-            rustc_hash::FxHashMap::default();
+            rustc_hash::FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
         for (k, mut words) in map {
             words.sort_by_key(|b| std::cmp::Reverse(b.1));
-            words.truncate(16);
             exact.insert(k, words.into_iter().map(|(w, _)| w).collect());
         }
 
@@ -363,7 +399,7 @@ impl PhoneticKeyIndex {
     /// then checks them against `self.map`. Runs in < 2 µs with zero extra heap RAM.
     pub fn lookup_fuzzy<'a>(&'a self, roman_query: &str) -> impl Iterator<Item = &'a String> {
         let key = collapse_key(roman_query);
-        let chars: Vec<char> = key.chars().collect();
+        let kb = key.as_bytes();
         let exact = self.map.get(&key);
 
         let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
@@ -374,20 +410,20 @@ impl PhoneticKeyIndex {
         }
 
         let mut results: Vec<&'a String> = Vec::new();
+        let mut scratch = Vec::<u8>::with_capacity(kb.len() + 1);
 
         // 1. Single-char deletions of the query key (user typed an extra char)
-        if chars.len() >= 3 {
-            for drop_pos in 0..chars.len() {
-                let del_key: String = chars
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| i != drop_pos)
-                    .map(|(_, &c)| c)
-                    .collect();
-                if let Some(words) = self.map.get(&del_key) {
-                    for w in words {
-                        if seen.insert(w.as_str()) {
-                            results.push(w);
+        if kb.len() >= 3 {
+            for drop_pos in 0..kb.len() {
+                scratch.clear();
+                scratch.extend_from_slice(&kb[..drop_pos]);
+                scratch.extend_from_slice(&kb[drop_pos + 1..]);
+                if let Ok(del_key) = std::str::from_utf8(&scratch) {
+                    if let Some(words) = self.map.get(del_key) {
+                        for w in words {
+                            if seen.insert(w.as_str()) {
+                                results.push(w);
+                            }
                         }
                     }
                 }
@@ -396,24 +432,20 @@ impl PhoneticKeyIndex {
 
         // 2. Single-char insertions of common phonetic characters into query key
         //    (e.g. 'sati' -> 'sathi' via 'h', 'nmaste' -> 'namaste' via 'a')
-        const INSERT_CHARS: [char; 6] = ['a', 'h', 'i', 'u', 'e', 'o'];
-        if chars.len() >= 2 && chars.len() <= 12 {
-            for ins_pos in 0..=chars.len() {
-                for &c in &INSERT_CHARS {
-                    let mut ins_key = String::with_capacity(chars.len() + 1);
-                    for (i, &ch) in chars.iter().enumerate() {
-                        if i == ins_pos {
-                            ins_key.push(c);
-                        }
-                        ins_key.push(ch);
-                    }
-                    if ins_pos == chars.len() {
-                        ins_key.push(c);
-                    }
-                    if let Some(words) = self.map.get(&ins_key) {
-                        for w in words {
-                            if seen.insert(w.as_str()) {
-                                results.push(w);
+        const INSERT_BYTES: [u8; 6] = [b'a', b'h', b'i', b'u', b'e', b'o'];
+        if kb.len() >= 2 && kb.len() <= 12 {
+            for ins_pos in 0..=kb.len() {
+                for &b in &INSERT_BYTES {
+                    scratch.clear();
+                    scratch.extend_from_slice(&kb[..ins_pos]);
+                    scratch.push(b);
+                    scratch.extend_from_slice(&kb[ins_pos..]);
+                    if let Ok(ins_key) = std::str::from_utf8(&scratch) {
+                        if let Some(words) = self.map.get(ins_key) {
+                            for w in words {
+                                if seen.insert(w.as_str()) {
+                                    results.push(w);
+                                }
                             }
                         }
                     }
@@ -505,13 +537,11 @@ pub fn attach_devanagari_suffix(base_word: &str, suffix: &str) -> String {
 pub fn strip_roman_suffixes(roman: &str) -> Vec<(&'static str, &'static str)> {
     let lower = roman.to_ascii_lowercase();
     let mut results: Vec<(&'static str, &'static str)> = Vec::new();
-    let mut seen_roman: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    let mut seen_pairs: rustc_hash::FxHashSet<(&str, &str)> = rustc_hash::FxHashSet::default();
     for &(rsuf, dsuf) in ROMAN_MORPH_SUFFIXES {
-        if lower.ends_with(rsuf) && lower.len() > rsuf.len() + 1 {
-            // Deduplicate on roman suffix (multiple dsuf entries for same rsuf)
-            if seen_roman.insert(rsuf) {
-                results.push((rsuf, dsuf));
-            }
+        if lower.ends_with(rsuf) && lower.len() > rsuf.len() + 1 && seen_pairs.insert((rsuf, dsuf))
+        {
+            results.push((rsuf, dsuf));
         }
     }
     results
@@ -531,12 +561,16 @@ pub fn strip_roman_suffixes(roman: &str) -> Vec<(&'static str, &'static str)> {
 /// 3. Velar nasal 'ng' intent: 'ng' matches 'ङ्' conjunct (सङ्गठन, रङ्ग) over bare anusvara 'ं'.
 /// 4. Standard Nepali plural suffix: "haru" in Roman corresponds to standard "हरू".
 pub fn matra_fidelity_score(roman: &str, dev: &str) -> f64 {
-    let mut delta = 0.0f64;
     let r_lower = roman.to_ascii_lowercase();
-
-    // 1. Exact canonical phonetic key match
     let r_key = collapse_key(&r_lower);
     let d_key = devanagari_to_collapsed_key(dev);
+    matra_fidelity_score_with_keys(&r_lower, &r_key, dev, &d_key)
+}
+
+pub fn matra_fidelity_score_with_keys(r_lower: &str, r_key: &str, dev: &str, d_key: &str) -> f64 {
+    let mut delta = 0.0f64;
+
+    // 1. Exact canonical phonetic key match
     if r_key == d_key {
         delta += 0.15;
     } else {
@@ -668,11 +702,20 @@ mod tests {
             PhoneticKeyIndex::build(entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())), 0);
         let map_elapsed = map_start.elapsed();
 
+        let map12_start = Instant::now();
+        let idx12 = PhoneticKeyIndex::build(
+            entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())),
+            12,
+        );
+        let map12_elapsed = map12_start.elapsed();
+
         eprintln!(
-            "Lexicon 700k FST dump: {:?}, Key map build ({} keys): {:?}",
+            "Lexicon 700k FST dump: {:?}, Key map min_level=0 ({} keys): {:?}, min_level=12 ({} keys): {:?}",
             decode_elapsed,
             idx.len(),
-            map_elapsed
+            map_elapsed,
+            idx12.len(),
+            map12_elapsed
         );
     }
 

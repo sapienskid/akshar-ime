@@ -15,7 +15,6 @@ pub fn project_multi_keys(devanagari: &str) -> Vec<String> {
     for i in 0..n {
         let c = chars[i];
         let next = if i + 1 < n { Some(chars[i + 1]) } else { None };
-        let is_word_final = i + 1 == n;
 
         if let Some((rom_std, rom_colloq)) = map_consonant(c) {
             canonical.push_str(rom_std);
@@ -29,7 +28,7 @@ pub fn project_multi_keys(devanagari: &str) -> Vec<String> {
             if !has_explicit_matra_or_halanta {
                 canonical.push('a');
                 colloquial.push('a');
-                if i == 0 || is_word_final {
+                if i == 0 {
                     schwa_dropped.push('a');
                 }
             }
@@ -74,7 +73,6 @@ pub fn project_colloquial_keys(devanagari: &str) -> Vec<String> {
     for i in 0..n {
         let c = chars[i];
         let next = if i + 1 < n { Some(chars[i + 1]) } else { None };
-        let is_word_final = i + 1 == n;
 
         if let Some((rom_std, rom_colloq)) = map_consonant(c) {
             canonical.push_str(rom_std);
@@ -87,7 +85,7 @@ pub fn project_colloquial_keys(devanagari: &str) -> Vec<String> {
             if !has_explicit_matra_or_halanta {
                 canonical.push('a');
                 colloquial.push('a');
-                if i == 0 || is_word_final {
+                if i == 0 {
                     schwa_dropped.push('a');
                 }
             }

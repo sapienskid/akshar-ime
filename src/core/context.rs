@@ -39,9 +39,8 @@ impl ContextModel {
         if let Some(&prev_word_id) = self.history.back() {
             for (word_id, score) in suggestions.iter_mut() {
                 if let Some(&bigram_count) = self.bigrams.get(&(prev_word_id, *word_id)) {
-                    // Simple boost: add a factor of the bigram count, scaled to
-                    // the engine's u64 score range (FRESH_SCALE ~ 1e6).
-                    let boost = (bigram_count as f64).log2() * 10_000.0;
+                    // Smooth log boost so count == 1 receives a non-zero boost (~10,000).
+                    let boost = ((bigram_count as f64) + 1.0).log2() * 10_000.0;
                     *score += boost as u64;
                 }
             }

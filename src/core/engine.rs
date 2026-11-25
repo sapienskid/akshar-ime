@@ -40,22 +40,28 @@ const QUERY_VARIANT_LIMIT: usize = 6;
 /// 62.10, in-list 84.40 / 84.43 / 84.43) at a third less time; the old
 /// single mixed-length beam needed 64 and still lost long-chunk words.
 /// Override with AKSHAR_BEAM.
-const DECODER_BEAM: usize = 32;
+const DECODER_BEAM: usize = 24;
 
 fn decoder_beam() -> usize {
-    std::env::var("AKSHAR_BEAM")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| (8..=512).contains(&v))
-        .unwrap_or(DECODER_BEAM)
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("AKSHAR_BEAM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| (8..=512).contains(&v))
+            .unwrap_or(DECODER_BEAM)
+    })
 }
 
 fn cache_limit() -> usize {
-    std::env::var("AKSHAR_CACHE_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| v > 0 && v <= 4096)
-        .unwrap_or(256)
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("AKSHAR_CACHE_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0 && v <= 4096)
+            .unwrap_or(256)
+    })
 }
 
 /// Scale converting a reranker log-score into the engine's higher-better u64 score.
@@ -113,16 +119,22 @@ const DEFAULT_FUZZY_BASE: u64 = 600_000;
 const FUZZY_DISTANCE_PENALTY_SCALE: u64 = 150_000;
 
 fn user_trie_base() -> u64 {
-    std::env::var("AKSHAR_USER_TRIE_BASE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_USER_TRIE_BASE)
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("AKSHAR_USER_TRIE_BASE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_USER_TRIE_BASE)
+    })
 }
 fn fuzzy_base() -> u64 {
-    std::env::var("AKSHAR_FUZZY_BASE")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_FUZZY_BASE)
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("AKSHAR_FUZZY_BASE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_FUZZY_BASE)
+    })
 }
 
 pub struct ImeEngine {
@@ -168,6 +180,123 @@ pub struct ImeEngine {
     /// Ephemeral session state: never persisted, never learned.
     prev_word: Option<String>,
     suggestion_cache: RefCell<FxHashMap<String, Vec<(String, u64)>>>,
+}
+
+/// Collect and deduplicate candidates across all generative and empirical sources:
+/// (1) generative lattice + dictionary-constrained beam search (`decode_union`),
+/// (2) query spelling variants (`qv_alt`),
+/// (3) `PhoneticKeyIndex` exact & 1-edit fuzzy neighborhood,
+/// (4) factored Nepali morphology (`strip_roman_suffixes`), and
+/// (5) English / code-mixed G2P (`generate_english_and_codemixed_candidates`).
+///
+/// Newly surfaced non-decoder candidates are scored under `decoder.score_candidate`
+/// so both training (`train.rs`) and runtime inference share one identical pool.
+pub fn collect_unified_candidates(
+    roman: &str,
+    query_variants: &[crate::core::normalizer::RomanVariant],
+    decoder: &ModelDecoder,
+    dict: Option<&dyn crate::core::decoder::Dictionary>,
+    phonetic_index: &crate::core::phonetic_key::PhoneticKeyIndex,
+    beam_cap: usize,
+) -> Vec<crate::core::decoder::DecodedCandidate> {
+    use crate::core::decoder::{
+        DecodedCandidate, SRC_ENGLISH, SRC_MORPH, SRC_PHON_EXACT, SRC_PHON_FUZZY,
+    };
+
+    let mut cands = decoder.decode_union(roman, beam_cap, dict);
+    let mut index_by_dev: rustc_hash::FxHashMap<String, usize> = cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.dev.clone(), i))
+        .collect();
+
+    // Decode alt-variants (`qv_alt`) only selectively:
+    // - Up to 1 alt (penalty <= 1) when primary lattice stalled (<4 candidates) and
+    //   PhoneticKeyIndex has no exact match.
+    // - Up to 2 alts (penalty <= 2) when input uses colloquial doubled vowels
+    //   ("ee"/"oo", ~2% of queries) where Indian/Nepali Romanization maps ee->ी, oo->ू.
+    // Whenever an alt finds a lower emission+LM cost for an existing candidate, take the better score.
+    let has_ee_oo = roman.contains("ee") || roman.contains("oo");
+    let max_alts = if has_ee_oo {
+        2
+    } else if cands.len() < 4 && phonetic_index.lookup(roman).is_empty() {
+        1
+    } else {
+        0
+    };
+    let max_penalty = if has_ee_oo { 2 } else { 1 };
+    let mut alts_decoded = 0usize;
+    if max_alts > 0 {
+        for qv_alt in query_variants.iter().skip(1) {
+            if qv_alt.penalty > max_penalty || alts_decoded >= max_alts {
+                break;
+            }
+            if qv_alt.roman != roman {
+                let alt_cands = decoder.decode_union(&qv_alt.roman, beam_cap, dict);
+                for mut c in alt_cands {
+                    c.emit += qv_alt.penalty as f64 * 1.5;
+                    if let Some(&idx) = index_by_dev.get(&c.dev) {
+                        cands[idx].source_flags |= c.source_flags;
+                        if c.emit + c.lm < cands[idx].emit + cands[idx].lm {
+                            cands[idx].emit = c.emit;
+                            cands[idx].lm = c.lm;
+                        }
+                    } else {
+                        index_by_dev.insert(c.dev.clone(), cands.len());
+                        cands.push(c);
+                    }
+                }
+                alts_decoded += 1;
+            }
+        }
+    }
+
+    let chunk_tbl = decoder.query_chunk_table(roman);
+    let mut upsert = |dev: String, flag: u8| {
+        if let Some(&idx) = index_by_dev.get(&dev) {
+            cands[idx].source_flags |= flag;
+        } else {
+            let (emit, lm, akshara_count) =
+                decoder.score_candidate_with_table(roman, &chunk_tbl, &dev);
+            index_by_dev.insert(dev.clone(), cands.len());
+            cands.push(DecodedCandidate {
+                dev,
+                emit,
+                lm,
+                akshara_count,
+                source_flags: flag,
+            });
+        }
+    };
+
+    if !crate::core::ablation::no_phonetic_key() {
+        for word in phonetic_index.lookup(roman).iter().take(8) {
+            upsert(word.clone(), SRC_PHON_EXACT);
+        }
+        for word in phonetic_index.lookup_fuzzy(roman).take(6) {
+            upsert(word.clone(), SRC_PHON_FUZZY);
+        }
+        for (rsuf, dsuf) in crate::core::phonetic_key::strip_roman_suffixes(roman) {
+            let stem_len = roman.len().saturating_sub(rsuf.len());
+            let stem = &roman[..stem_len];
+            for base_word in phonetic_index.lookup(stem).iter().take(3) {
+                let inflected =
+                    crate::core::phonetic_key::attach_devanagari_suffix(base_word, dsuf);
+                upsert(inflected, SRC_MORPH);
+            }
+        }
+        if !crate::core::ablation::no_english_candidates() {
+            for cand in
+                crate::core::english_loanword_upgrade::generate_english_and_codemixed_candidates(
+                    roman,
+                )
+            {
+                upsert(cand.devanagari, SRC_ENGLISH);
+            }
+        }
+    }
+
+    cands
 }
 
 impl ImeEngine {
@@ -271,10 +400,17 @@ impl ImeEngine {
         let phonetic_index = if crate::core::ablation::no_phonetic_key() {
             crate::core::phonetic_key::PhoneticKeyIndex::default()
         } else if let Some(ref lex) = lexicon {
+            #[cfg(not(target_arch = "wasm32"))]
+            let min_lvl = std::env::var("AKSHAR_PHON_MIN_LEVEL")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(12);
+            #[cfg(target_arch = "wasm32")]
+            let min_lvl = 12u8;
             let entries = lex.entries();
             crate::core::phonetic_key::PhoneticKeyIndex::build(
                 entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())),
-                0,
+                min_lvl,
             )
         } else {
             crate::core::phonetic_key::PhoneticKeyIndex::default()
@@ -483,10 +619,28 @@ impl ImeEngine {
 
         // 0. Special token suggestions: raw Latin bypass (URLs, emails, @handles, #hashtags, identifiers),
         //    time expressions (e.g. "10am", "10:30pm", "a.m.", "p.m."), units ("10kg"), and uppercase acronyms.
-        if let Some(special) =
+        //    Also handle bracketed/quoted forms like "(10am)" or "\"10kg\"".
+        if let Some(mut special) =
             crate::core::english_loanword_upgrade::special_token_suggestions(prefix)
         {
+            special.truncate(count);
             return finish(special);
+        }
+        let inner =
+            prefix.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"'));
+        if !inner.is_empty() && inner.len() < prefix.len() {
+            if let Some(mut special) =
+                crate::core::english_loanword_upgrade::special_token_suggestions(inner)
+            {
+                let start_off = prefix.find(inner).unwrap_or(0);
+                let lead = devanagari_literal(&prefix[..start_off]);
+                let trail = devanagari_literal(&prefix[start_off + inner.len()..]);
+                for (s, _) in special.iter_mut() {
+                    *s = format!("{lead}{s}{trail}");
+                }
+                special.truncate(count);
+                return finish(special);
+            }
         }
 
         // Maximal runs of letters (words for the model) and of everything
@@ -569,13 +723,9 @@ impl ImeEngine {
                 .or_insert(score);
         };
 
-        // 1. Fresh transliterations from the generative decoder.  With the
-        //    corpus vocabulary available, rank them with the trained discriminative
-        //    reranker (81.02% native top-1 on test); otherwise fall back to
-        //    the 5-feature MERT reranker.  We decode the base roman only: the
-        //    model's learned emissions already absorb v/w and vowel-length
-        //    spelling variants, so re-decoding soft variants is pure latency.
-        //    Depth 50 matches the depth the discriminative model was trained on.
+        let unified_mode = self.dense_weights.len() >= crate::core::reranker::DENSE_DIM;
+
+        // 1. Fresh transliterations + discriminative reranking.
         let mut fresh_scores: HashMap<String, u64> = HashMap::new();
         if let Some(qv) = query_variants.first() {
             let roman = qv.roman.as_str();
@@ -603,7 +753,8 @@ impl ImeEngine {
                         lexicon,
                         lang: self
                             .language
-                            .and_then(|l| lexicon.lang_index(&self.langs[l])),
+                            .and_then(|l| self.langs.get(l))
+                            .and_then(|code| lexicon.lang_index(code)),
                     });
             let vocab_counts =
                 self.reranker_data
@@ -618,30 +769,42 @@ impl ImeEngine {
                     .as_ref()
                     .map(|c| c as &dyn crate::core::reranker::WordCounts),
             };
-            let mut cands = self.decoder.decode_union(roman, (count * 4).max(50), dict);
-            let mut alts_decoded = 0usize;
-            for qv_alt in query_variants.iter().skip(1) {
-                if qv_alt.penalty > 2 || alts_decoded >= 2 {
-                    break;
-                }
-                if qv_alt.roman != roman {
-                    let alt_cands =
-                        self.decoder
-                            .decode_union(&qv_alt.roman, (count * 4).max(50), dict);
-                    let mut seen: rustc_hash::FxHashSet<String> =
-                        cands.iter().map(|c| c.dev.clone()).collect();
-                    for mut c in alt_cands {
-                        c.emit += qv_alt.penalty as f64 * 1.5;
-                        if seen.insert(c.dev.clone()) {
-                            cands.push(c);
-                        }
+            let cands = if unified_mode {
+                collect_unified_candidates(
+                    roman,
+                    &query_variants,
+                    &self.decoder,
+                    dict,
+                    &self.phonetic_index,
+                    (count * 4).max(50),
+                )
+            } else {
+                let mut cands = self.decoder.decode_union(roman, (count * 4).max(50), dict);
+                let mut alts_decoded = 0usize;
+                for qv_alt in query_variants.iter().skip(1) {
+                    if qv_alt.penalty > 2 || alts_decoded >= 2 {
+                        break;
                     }
-                    alts_decoded += 1;
+                    if qv_alt.roman != roman {
+                        let alt_cands =
+                            self.decoder
+                                .decode_union(&qv_alt.roman, (count * 4).max(50), dict);
+                        let mut seen: rustc_hash::FxHashSet<String> =
+                            cands.iter().map(|c| c.dev.clone()).collect();
+                        for mut c in alt_cands {
+                            c.emit += qv_alt.penalty as f64 * 1.5;
+                            if seen.insert(c.dev.clone()) {
+                                cands.push(c);
+                            }
+                        }
+                        alts_decoded += 1;
+                    }
                 }
-            }
+                cands
+            };
             let zero = crate::core::reranker::NoCounts;
             let counts: &dyn crate::core::reranker::WordCounts = counts.unwrap_or(&zero);
-            let ranked: Vec<(String, f64)> = crate::core::reranker::rerank_with_norm(
+            let mut ranked: Vec<(String, f64)> = crate::core::reranker::rerank_with_norm(
                 roman,
                 &cands,
                 counts,
@@ -660,14 +823,16 @@ impl ImeEngine {
                 }),
                 self.language
                     .and_then(|l| self.gamma_lang.get(l).copied())
-                    .or(self.gamma_auto),
+                    .or(self.gamma_auto)
+                    .or(unified_mode.then_some(1.0)),
             );
-            let mut ranked = ranked;
-            for (dev, s) in &mut ranked {
-                let fidelity = crate::core::phonetic_key::matra_fidelity_score(roman, dev);
-                *s += fidelity;
+            if !unified_mode {
+                for (dev, s) in &mut ranked {
+                    let fidelity = crate::core::phonetic_key::matra_fidelity_score(roman, dev);
+                    *s += fidelity;
+                }
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             }
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
             let s_max = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
             for (dev, s) in ranked {
@@ -678,19 +843,15 @@ impl ImeEngine {
             }
         }
 
-        // 2. Candidates from empirical phonetic-key index (kappa(phi(D))).
-        //    Calibrated to sit below the decoder's top-1 (800,000) so exact decodes
-        //    are never hijacked, but inside the top-8 band (~480,000 - 595,000)
-        //    so missing gold words are surfaced into the candidate list.
-        //
-        //    2a. Exact key match — same as before.
-        //    2b. Deletion-1 fuzzy neighborhood — catches minor phonetic variants
-        //        (e.g. "sati" → साथी when canonical key is "sathi"). Small penalty
-        //        (-5,000) so exact hits always rank first.
-        //    2c. Factored morphology — strip a roman suffix, look up the stem in the
-        //        phonetic index, then reattach the Devanagari suffix.  Handles
-        //        inflected forms whose base stem IS in the lexicon.
-        if !crate::core::ablation::no_phonetic_key() {
+        // 2. Legacy empirical phonetic-key & English bands for pre-E3 containers (< 45 dims).
+        let lex_lang_idx = self.lexicon.as_ref().and_then(|l| {
+            self.language
+                .and_then(|idx| self.langs.get(idx))
+                .and_then(|code| l.lang_index(code))
+        });
+        let mut eng_cand_set: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+
+        if !unified_mode && !crate::core::ablation::no_phonetic_key() {
             if let Some(qv) = query_variants.first() {
                 let roman = qv.roman.as_str();
 
@@ -699,7 +860,7 @@ impl ImeEngine {
                     let lvl = self
                         .lexicon
                         .as_ref()
-                        .map(|l| l.level(word, self.language))
+                        .map(|l| l.level(word, lex_lang_idx))
                         .unwrap_or(128) as u64;
                     let score = 480_000 + (lvl * 450);
                     add(word.clone(), score);
@@ -712,7 +873,7 @@ impl ImeEngine {
                     let lvl = self
                         .lexicon
                         .as_ref()
-                        .map(|l| l.level(word, self.language))
+                        .map(|l| l.level(word, lex_lang_idx))
                         .unwrap_or(128) as u64;
                     let score = 380_000 + (lvl * 250);
                     add(word.clone(), score);
@@ -733,7 +894,7 @@ impl ImeEngine {
                         let lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(base_word, self.language))
+                            .map(|l| l.level(base_word, lex_lang_idx))
                             .unwrap_or(64) as u64;
                         // Morphological candidates are lower confidence than exact dictionary keys.
                         let score = 350_000 + (lvl * 250);
@@ -742,15 +903,8 @@ impl ImeEngine {
                 }
 
                 // 2d. English loanword & code-mixed phonemic transduction.
-                //     Converts English orthography into conventional Devanagari
-                //     spellings (e.g. side -> साइड, biscuit -> बिस्कुट).
-                //
-                //     This path is measured, not assumed: on the held-out AK
-                //     split it buys +0.56pp in-list@8 and costs 0.93pp on valid,
-                //     which nets to zero across the two splits. It is kept for
-                //     the capability it adds (OOV English and code-mixed input),
-                //     and `AKSHAR_NO_ENGLISH_CANDIDATES=1` ablates it from the
-                //     shipped binary.
+                //     Deduplicated: `generate_english_and_codemixed_candidates` already runs
+                //     `english_to_devanagari` once for suffix-stripped stems and full word.
                 if !crate::core::ablation::no_english_candidates() {
                     for cand in
                         crate::core::english_loanword_upgrade::generate_english_and_codemixed_candidates(
@@ -760,7 +914,7 @@ impl ImeEngine {
                         let full_lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(&cand.devanagari, self.language))
+                            .map(|l| l.level(&cand.devanagari, lex_lang_idx))
                             .unwrap_or(0) as u64;
 
                         let stem_lvl = if !cand.nepali_suffix_devanagari.is_empty() {
@@ -770,7 +924,7 @@ impl ImeEngine {
                                 .unwrap_or(&cand.devanagari);
                             self.lexicon
                                 .as_ref()
-                                .map(|l| l.level(dev_stem, self.language))
+                                .map(|l| l.level(dev_stem, lex_lang_idx))
                                 .unwrap_or(0) as u64
                         } else {
                             0
@@ -785,22 +939,8 @@ impl ImeEngine {
                             // Unattested in lexicon: reachability band
                             390_000 + ((cand.confidence * 40_000.0) as u64)
                         };
+                        eng_cand_set.insert(cand.devanagari.clone());
                         add(cand.devanagari, score);
-                    }
-
-                    // Broader open-vocabulary English phonemizer coverage.
-                    for eng_dev in crate::core::english_phonetic::english_to_devanagari(roman) {
-                        let lvl = self
-                            .lexicon
-                            .as_ref()
-                            .map(|l| l.level(&eng_dev, self.language))
-                            .unwrap_or(0) as u64;
-                        let score = if lvl > 0 {
-                            490_000 + (lvl * 450)
-                        } else {
-                            380_000
-                        };
-                        add(eng_dev, score);
                     }
                 }
             }
@@ -866,15 +1006,28 @@ impl ImeEngine {
         // 6. In-beam orthographic tie-breaker (D5 / MANUAL §16/§17.2).
         //    Resolves close candidate ties (gap <= 350,000) between words that share the
         //    same canonical phonetic key (e.g. रूखो vs रुखो, ईश्वर vs इश्वर, चीज vs चिज).
-        if out.len() >= 2 && out[0].1 < user_trie_base() {
+        if !unified_mode && out.len() >= 2 && out[0].1 < user_trie_base() {
             let top_score = out[0].1;
             let top_word = out[0].0.clone();
             let top_key = crate::core::phonetic_key::devanagari_to_collapsed_key(&top_word);
             let top_lvl = self
                 .lexicon
                 .as_ref()
-                .map(|l| l.level(&top_word, self.language))
+                .map(|l| l.level(&top_word, lex_lang_idx))
                 .unwrap_or(0);
+            let cap = user_trie_base().saturating_sub(1);
+            // Keep Stage-6 promotions strictly below `user_trie_base()` (so learned words
+            // at >=900k always win) while preserving score ordering above 880k instead
+            // of clamping distinct scores onto one tie value.
+            let compress_promoted = |raw: u64| -> u64 {
+                let threshold = cap.saturating_sub(20_000);
+                if raw <= threshold {
+                    raw
+                } else {
+                    let excess = (raw - threshold) / 32;
+                    (threshold + excess).min(cap)
+                }
+            };
 
             let r_lower = prefix.to_ascii_lowercase();
             let r_key = crate::core::phonetic_key::collapse_key(&r_lower);
@@ -886,7 +1039,7 @@ impl ImeEngine {
                         let c_lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(cand, self.language))
+                            .map(|l| l.level(cand, lex_lang_idx))
                             .unwrap_or(0);
                         let mut bonus: i64 = 0;
 
@@ -918,19 +1071,6 @@ impl ImeEngine {
                             }
                         }
 
-                        // NOTE: the minimal-pair matra score (D25) was removed
-                        // here. On the held-out benchmark it cost 0.76 pp top-1
-                        // and 1.67 pp cold-start session accuracy while moving
-                        // no curated stratum, so it did not earn its place.
-                        // score_minimal_pair_matra is retained for a rework.
-
-                        // 'ng' cluster fidelity:
-                        if r_lower.contains("ng")
-                            && cand.contains("\u{0919}\u{094D}")
-                            && !top_word.contains("\u{0919}\u{094D}")
-                        {
-                            bonus += 360_000;
-                        }
                         // Plural suffix standard preference:
                         if r_lower.contains("haru") {
                             if cand.contains("हरू") && !top_word.contains("हरू") {
@@ -939,11 +1079,7 @@ impl ImeEngine {
                                 bonus -= 360_000;
                             }
                         }
-                        // Standard Nepali orthography root preferences:
                         if cand.starts_with("रू") && top_word.starts_with("रु") {
-                            bonus += 360_000;
-                        }
-                        if cand.starts_with("ई") && top_word.starts_with("इ") {
                             bonus += 360_000;
                         }
                         if cand.starts_with("बू") && top_word.starts_with("बु") {
@@ -954,15 +1090,16 @@ impl ImeEngine {
                         }
 
                         if bonus > 0 {
-                            *score = score.saturating_add(bonus as u64);
+                            *score = compress_promoted(score.saturating_add(bonus as u64));
+                        } else if bonus < 0 {
+                            *score = score.saturating_sub((-bonus) as u64);
                         }
                     } else if c_key == r_key && top_key != r_key {
                         // Case B: Candidate matches user query key exactly, but top1 does not.
-                        // Checks for decoder hallucinations, missing trailing vowels, split clusters.
                         let c_lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(cand, self.language))
+                            .map(|l| l.level(cand, lex_lang_idx))
                             .unwrap_or(0);
 
                         if c_lvl >= 24 {
@@ -970,7 +1107,7 @@ impl ImeEngine {
                                 || r_key.chars().last() != top_key.chars().last();
 
                             if promote {
-                                *score = score.saturating_add(360_000);
+                                *score = compress_promoted(score.saturating_add(360_000));
                             }
                         }
                     } else if crate::core::multi_key_generator::project_colloquial_keys(cand)
@@ -984,32 +1121,24 @@ impl ImeEngine {
                         let c_lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(cand, self.language))
+                            .map(|l| l.level(cand, lex_lang_idx))
                             .unwrap_or(0);
 
                         if c_lvl >= 16 {
-                            *score = score.saturating_add(360_000);
+                            *score = compress_promoted(score.saturating_add(360_000));
                         }
-                    } else if top_lvl == 0 {
+                    } else if top_lvl == 0 && eng_cand_set.contains(cand.as_str()) {
                         // Case C: Top-1 candidate is an unlexicalized OOV non-word (level == 0),
                         // while competing candidate is an attested common Nepali word
                         // produced by English loanword phonemic transduction.
                         let c_lvl = self
                             .lexicon
                             .as_ref()
-                            .map(|l| l.level(cand, self.language))
+                            .map(|l| l.level(cand, lex_lang_idx))
                             .unwrap_or(0);
 
-                        if c_lvl >= 48 && !crate::core::ablation::no_english_candidates() {
-                            let is_eng_match = crate::core::english_loanword_upgrade::generate_english_and_codemixed_candidates(&r_lower)
-                                .iter()
-                                .any(|e| &e.devanagari == cand)
-                                || crate::core::english_phonetic::english_to_devanagari(&r_lower)
-                                    .iter()
-                                    .any(|e| e == cand);
-                            if is_eng_match {
-                                *score = score.saturating_add(360_000);
-                            }
+                        if c_lvl >= 48 {
+                            *score = compress_promoted(score.saturating_add(360_000));
                         }
                     }
                 }
@@ -1531,6 +1660,15 @@ mod tests {
         let out = engine.get_suggestions("na-ma", 8);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "न-म");
+    }
+
+    #[test]
+    fn bracketed_special_tokens_preserve_wrappers() {
+        let engine = engine_with(tiny_decoder().model);
+        let out = engine.get_suggestions("(10am)", 2);
+        assert!(!out.is_empty());
+        assert_eq!(out[0].0, "(१० AM)");
+        assert!(out.len() <= 2);
     }
 
     #[test]

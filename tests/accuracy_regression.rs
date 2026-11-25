@@ -34,11 +34,10 @@ use std::path::Path;
 
 const SAMPLE: usize = 400;
 
-/// Measured 60.35% on the full AK-Freq split; allow for sampling noise.
-const MIN_TOP1: f64 = 56.0;
-/// Measured 73.15% on the full AK-Freq split (top-3 of the k=8 list, which is
-/// the tightest of the three figures the eval harness reports).
-const MIN_TOP5: f64 = 66.0;
+/// Measured 84.72% on the full AK-Freq split (84.25% on n=400 sample); allow sampling margin.
+const MIN_TOP1: f64 = 78.0;
+/// Measured 95.25% top-5 on n=400 AK-Freq sample (95.59% in-list@8); allow sampling margin.
+const MIN_TOP5: f64 = 88.0;
 
 /// The first split that exists, in preference order.
 fn dataset() -> Option<&'static str> {
