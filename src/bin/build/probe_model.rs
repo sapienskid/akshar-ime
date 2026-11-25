@@ -84,6 +84,22 @@ fn main() {
                 t_sz as f64 / (1024.0 * 1024.0),
                 (t_sz as f64 / m_bytes as f64) * 100.0
             );
+            if let Some(ref et) = unified.eng_translit {
+                let et_sz = bincode::serialized_size(&et.aksharas).unwrap_or(0)
+                    + codec::encode_chunks(&et.chunks).len() as u64
+                    + codec::encode_adjacency(&et.emissions).len() as u64
+                    + codec::encode_adjacency(&et.bigrams).len() as u64
+                    + codec::encode_weights(&et.backoff).len() as u64
+                    + codec::encode_weights(&et.unigram_kn).len() as u64
+                    + codec::encode_weights(&et.word_start).len() as u64;
+                println!(
+                    "  Eng/NE Sub-Model  : {:>7.2} MB ({:>5.1}%) [{} aksharas, {} chunks]",
+                    et_sz as f64 / (1024.0 * 1024.0),
+                    (et_sz as f64 / m_bytes as f64) * 100.0,
+                    et.aksharas.len(),
+                    et.chunks.len()
+                );
+            }
             println!(
                 "  Sparse Reranker   : {:>7.2} MB ({:>5.1}%)",
                 s_sz as f64 / (1024.0 * 1024.0),

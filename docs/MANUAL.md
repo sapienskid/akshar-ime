@@ -229,22 +229,23 @@ make train && make model
 make eval SPLIT=test          # or: make eval-session
 ```
 
-### Current Nepali-only edition (2026-11-25, E1–E4)
+### Current Nepali-only edition (2026-11-25, E1–E6)
 
-Measured with `eval_langs --ceiling 50 --lang-aware --threads 1` on the promoted unified container (`data/akshar.model`, 10.05 MB, 700k lexicon, `prune_lm --trigram-threshold 1e-4` before `calibrate_blend`), superseding the earlier 2026-10-11 (`60.35%` / `62.16%` / `80.20%` / `84.00%`) baseline:
+Measured with `eval_langs --ceiling 50 --threads 1` on the promoted v9 unified container (`data/akshar.model`, 10.21 MB, 700k lexicon + 0.16 MB English/NE bigram EM sub-model, `prune_lm --trigram-threshold 1e-4` before `calibrate_blend`, default `language = Some(0)` residual head), superseding E4 (`65.84%` / `85.93%` / `91.00%` pooled; `37.94%` `AK-NEF`) and the earlier 2026-10-11 (`60.35%` / `62.16%` / `80.20%` / `84.00%`) baseline:
 
 | Benchmark / Stratum | $n$ | Top-1 | Top-3 | In-List@8 | Reach@50 | MRR | Latency (1 thread) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`test.jsonl` Pooled** | **4,101** | **65.84%** | **79.83%** | **85.93%** | **91.00%** | **0.734** | **0.712–0.785 ms** mean (p95 `1.19–1.32`, p99 `1.68–1.82`) |
-| ↳ `AK-Freq` (native; lenient `86.67%`) | 2,108 | **84.72%** | 93.69% | **95.59%** | 96.58% | 0.893 | (IndicXlit ref: `80.2` / `+LM 86.6`) |
-| ↳ `AK-NEF` (named entity frequent) | 817 | **37.94%** | 58.02% | **69.16%** | 82.74% | 0.490 | — |
-| ↳ `AK-NEI` (named entity infrequent) | 1,176 | **51.36%** | 70.15% | **80.27%** | 86.73% | 0.618 | — |
-| **`valid.jsonl` Pooled** | **2,804** | **70.86%** | **89.16%** | **95.44%** | **97.50%** | **0.804** | **0.924 ms** mean (p95 `1.566`, p99 `2.069`) |
-| ↳ `IndicCorp` (running text) | 1,989 | **65.26%** | 86.98% | **95.07%** | 97.39% | 0.767 | — |
-| `eval_session --lang-aware` | 20,000 | **80.32%** cold | — | — | — | — | **98.17%** session overall |
-| `eval_stratified` (7 strata) | 173 | **80.35%** valid (`72.83%` strict) | — | **98.84%** | 98.84% | **0.885** | `97.69%` Popup@5; `1.04x` keystroke ratio |
+| **`test.jsonl` Pooled** | **4,101** | **65.86%** | **79.81%** | **86.54%** | **91.54%** | **0.735** | **0.873–0.915 ms** mean (p95 `1.51–1.60`, p99 `2.16–2.22`) |
+| ↳ `AK-Freq` (native; lenient `86.62%`) | 2,108 | **84.63%** | 93.74% | **95.59%** | 96.63% | 0.892 | (IndicXlit ref: `80.2` / `+LM 86.6`) |
+| ↳ `AK-NEF` (named entity frequent) | 817 | **38.92%** | 57.89% | **71.11%** | 84.33% | 0.500 | (`+20/-4` in@8 vs E4, $p = 1.54\times 10^{-3}$) |
+| ↳ `AK-NEI` (named entity infrequent) | 1,176 | **50.94%** | 70.07% | **81.04%** | 87.41% | 0.617 | (`+12/-3` in@8 vs E4, $p = 3.52\times 10^{-2}$) |
+| **`valid.jsonl` Pooled** | **2,804** | **70.22%** | **88.84%** | **95.40%** | **97.72%** | **0.801** | **1.085 ms** mean (p95 `1.817`, p99 `2.316`) |
+| ↳ `AK-Freq` / `AK-Uni` | 525 / 279 | **86.86% / 81.72%** | — | **97.90% / 94.98%** | — | — | Pooled native (`804`): `85.07%` top-1 |
+| ↳ `IndicCorp` (running text) | 1,989 | **64.50%** | 86.53% | **94.97%** | 97.69% | 0.762 | — |
+| `eval_session` | 20,000 | **80.67%** cold | — | — | — | — | **98.20%** session overall (`99.62%` 2nd) |
+| `eval_stratified` (7 strata) | 173 | **84.97%** valid (`77.46%` strict) | — | **98.84%** | 98.84% | **0.914** | `98.27%` Popup@5; `1.03x` keystroke ratio |
 
-Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), and `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback).
+Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback), and `2026-11-25-e5-e6-english-ne-submodel.md` (default single-language unification, English/NE G2P rules, and `UnifiedModel` v9 `eng_translit` sub-model).
 
 ### Historical snapshot (2026-10-11, superseded by E1–E4 above)
 
@@ -889,10 +890,10 @@ well-formed inflections a frequency prior instead of zero.
 Features are standardised before scoring (`DenseNorm::z`, clamped to `[-8.0, 8.0]`):
 
 $$
-\text{score}_{\text{dense}}(D) \;=\; \sum_{k=0}^{44} w_k \cdot \frac{\phi_k(D) - \mu_k}{\sigma_k}.
+\text{score}_{\text{dense}}(D) \;=\; \sum_{k=0}^{48} w_k \cdot \frac{\phi_k(D) - \mu_k}{\sigma_k}.
 $$
 
-**Weights (`w`), $\mu$, and $\sigma$ all travel inside the unified model container (`DENSE_DIM = 45`).** Compiled-in fallback arrays (`W_DENSE`, `MEAN_DENSE`, `STD_DENSE`) were removed in the unified E3 overhaul; if an older model lacks `dense_weights`, `reranker.rs` falls back to identity normalisation and zero dense weights (leaving the heuristic baseline in charge). Features `0..45` span length-normalized emission/LM scores, within-list margins, `log1p(freq)`, `akshara_per_roman`, `in_core_vocab`, matra profile, clean morphology (`morph_effective_log_freq`), phonetic `kappa_exact`/`kappa_edit_norm`/`colloquial_exact`, aligned `matra_fidelity` & `vowel_length_match`, `english_ortho_x_eng`, and 5 generator provenance flags.
+**Weights (`w`), $\mu$, and $\sigma$ all travel inside the unified model container (`DENSE_DIM = 49`).** Compiled-in fallback arrays (`W_DENSE`, `MEAN_DENSE`, `STD_DENSE`) were removed in the unified E3 overhaul; if an older model lacks `dense_weights`, `reranker.rs` falls back to identity normalisation and zero dense weights (leaving the heuristic baseline in charge). Features `0..45` span length-normalized emission/LM scores, within-list margins, `log1p(freq)`, `akshara_per_roman`, `in_core_vocab`, matra profile, clean morphology (`morph_effective_log_freq`), phonetic `kappa_exact`/`kappa_edit_norm`/`colloquial_exact`, aligned `matra_fidelity` & `vowel_length_match`, `english_ortho_x_eng`, and 5 generator provenance flags; E6 added features `45..48` for the `eng_translit` sub-model (`eng_emit` margin, `eng_lm` margin, `(emit - eng_emit)/r_len`, and `eng_advantage * eng_ortho`), strictly query-gated to `eng_ortho >= 0.15`.
 
 ## Sparse lexicalized features
 
@@ -1084,13 +1085,13 @@ the **maximum** evidence per output string:
 
 | Source | Score | Notes |
 | :--- | :--- | :--- |
-| Unified cold-start pool (Decoder + `PhoneticKeyIndex` + Morphology + English G2P) | $800{,}000 / (1 + \text{cost})$ | **E3:** all cold-start sources are scored by Viterbi emission + KN LM + 45-feature reranker inside one pool; no Stage-6 post-hoc bands (`DENSE_DIM >= 45`) |
+| Unified cold-start pool (Decoder + `PhoneticKeyIndex` + Morphology + English G2P + `eng_translit`) | $800{,}000 / (1 + \text{cost})$ | **E3/E6:** all cold-start sources are scored by Viterbi emission + KN LM + 49-feature reranker inside one pool; no Stage-6 post-hoc bands (`DENSE_DIM >= 45`) |
 | User-confirmed trie | $900{,}000 + \text{freq}$ | prefix match on learned words |
 | User fuzzy (SymSpell) | $600{,}000 - 150{,}000 \cdot d$ | distance-verified, learned words only (D18 resolved; $450{,}000$ at $d=1$) |
 | Completions | $500{,}000 + \dots$ | prefix completions of user-learned words |
 | Context re-rank | multiplicative | user bigrams (`ContextModel`) |
 
-**E3 eliminated the cold-start `u64` band cliff.** Previously, `PhoneticKeyIndex` (`380k–480k`), morphology (`350k`), and English G2P (`390k–570k`) sat in hardcoded `u64` bands rescued only by fragile Stage-6 tie-breakers. In the unified architecture (`collect_unified_candidates`, `engine.rs`), all five cold-start candidate sources enter one deduplicated pool ranked directly by the 45-feature log-linear reranker; only user-learned trie (`900k`), D18 user SymSpell (`600k - 150k*d`), and `COMPLETION_BASE = 500k` remain personal-adaptation layers above/below it. (Pre-E3 models with `< 45` dense weights keep legacy band compatibility.)
+**E3 eliminated the cold-start `u64` band cliff.** Previously, `PhoneticKeyIndex` (`380k–480k`), morphology (`350k`), and English G2P (`390k–570k`) sat in hardcoded `u64` bands rescued only by fragile Stage-6 tie-breakers. In the unified architecture (`collect_unified_candidates`, `engine.rs`), all cold-start candidate sources enter one deduplicated pool ranked directly by the log-linear reranker (`DENSE_DIM = 49` in v9); only user-learned trie (`900k`), D18 user SymSpell (`600k - 150k*d`), and `COMPLETION_BASE = 500k` remain personal-adaptation layers above/below it. (Pre-E3 models with `< 45` dense weights keep legacy band compatibility.)
 
 ## Digits and punctuation
 
@@ -1149,12 +1150,11 @@ The engine loads exactly one artefact, `data/akshar.model`. It holds:
 | v5 | carries the reranker's dense normalisation statistics |
 | v6 | adds jointly-trained `dense_weights` (§17.1, W_DENSE trap) |
 | v7 | adds `langs`, `dense_lang_weights`, `gamma_auto`, `gamma_lang` (§8.6) |
-| **v8** | adds `lexicon: Option<LexiconData>` (§8.6), which supersedes `vocab_freq` when present |
+| v8 | adds `lexicon: Option<LexiconData>` (§8.6), which supersedes `vocab_freq` when present |
+| **v9** | appends optional `eng_translit: Option<TranslitModel>` (English/NE bigram EM sub-model, E6) |
 
-`save` writes v8; v1--v7 still load, each falling back the way its own row
-says (a v8 reader without a lexicon field present, i.e. any file older than
-v8, reconstructs the legacy `WordTrie`/`HashMap` path instead ---
-§7.3's `Dictionary` trait is what lets both paths share one decoder).
+`save` writes v9; v1--v8 still load, each falling back the way its own row
+says (a reader seeing no lexicon field reconstructs the legacy `WordTrie`/`HashMap` path instead --- §7.3's `Dictionary` trait is what lets both paths share one decoder; v1--v8 files set `eng_translit: None`).
 bincode is positional and not self-describing, so each version has its own
 struct and the reader dispatches on a version peeked from the header ---
 appending a field to an existing struct would silently corrupt every file
@@ -1914,14 +1914,14 @@ with compression (`Content-Encoding: br` or gzip) and a long immutable cache lif
 container (or legacy `translit_model.bin`) and retains its `lexicon` parameter as
 an ignored no-op for API backwards compatibility. Pass `null`.
 
-Single-thread desktop query latency after E4 is **0.718 ms mean** (`p50 0.661 ms`,
-`p99 1.660 ms`) on `test.jsonl`; WASM browser latency has not been re-profiled since E4.
+Single-thread desktop query latency after E6 is **0.873–0.915 ms mean** (`p50 0.791–0.835 ms`,
+`p99 2.155–2.224 ms`) on `test.jsonl` (vs E4 `0.712–0.785 ms`); WASM browser latency has not been re-profiled since E4.
 
 ## Offline tools
 
 | Binary | Purpose |
 | :--- | :--- |
-| `train` | full pipeline (EM + KN LM + 45-feature reranker), writes unified container |
+| `train` | full pipeline (EM + English/NE EM + KN LM + 49-feature reranker), writes v9 unified container |
 | `prepare_pairs` | build `data/pairs/{train,valid,test}.jsonl` from vendored splits |
 | `build_lexicon` | construct v8 FST `data/lexicon.bin` from corpus vocabulary |
 | `calibrate_blend` | tune dense/heuristic blend weight $\gamma$ on `valid.jsonl` |
@@ -1934,21 +1934,21 @@ Single-thread desktop query latency after E4 is **0.718 ms mean** (`p50 0.661 ms
 
 # Source map
 
-16,582 lines of Rust (`wc -l src/*.rs src/core/*.rs src/fuzzy/*.rs src/bin/**/*.rs`), plus
+17,118 lines of Rust (`wc -l src/*.rs src/core/*.rs src/fuzzy/*.rs src/bin/**/*.rs`), plus
 `src/ibus_engine.c` (381 lines) and `packages/engine-js/akshar-ime.js` (454 lines). Measured
 2026-11-25 against disk.
 
 | File | Lines | Role |
 | :--- | ---: | :--- |
-| `core/engine.rs` | 1,666 | orchestration, unified multi-source candidate pool, special tokens, user trie/learning |
+| `core/engine.rs` | 1,727 | orchestration, unified multi-source candidate pool, `eng_decoder`, special tokens, user learning |
 | `core/em_trainer.rs` | 1,254 | akshara phonetic DP seeding, scaled EM, Kneser-Ney LM construction |
-| `core/reranker.rs` | 1,042 | 45 dense features, $2^{20}$ sparse table, `WordCounts`, language conditioning, blend |
-| `core/english_phonetic.rs` | 904 | rule-based English grapheme-to-phoneme transduction & suffix stripping |
-| `core/decoder.rs` | 876 | shared lattice edges, backward dead-end pruning, Viterbi beam search, candidate scoring |
-| `core/english_loanword_upgrade.rs` | 872 | code-mixed English + Nepali clitics, acronyms, time/unit special-token bypass |
+| `core/reranker.rs` | 1,078 | 49 dense features (gated English margins), $2^{20}$ sparse table, `WordCounts`, blend |
+| `core/english_phonetic.rs` | 1,012 | rule-based English grapheme-to-phoneme transduction, toponyms & suffix guards |
+| `core/english_loanword_upgrade.rs` | 930 | code-mixed English + Nepali clitics, orthographic scorer, acronyms, special-token bypass |
+| `core/decoder.rs` | 899 | shared lattice edges, backward dead-end pruning, Viterbi beam search, candidate scoring |
 | `core/codec.rs` | 819 | compact container encoding |
+| `core/unified.rs` | 813 | container layout, v1--v9 version dispatch |
 | `core/phonetic_key.rs` | 755 | Devanagari/Roman collapsed key projection, `PhoneticKeyIndex`, `matra_fidelity`, morph |
-| `core/unified.rs` | 714 | container layout, v1--v8 version dispatch |
 | `wasm.rs` | 451 | WebAssembly bindings (`exportState`/`importState`) |
 | `core/translit_model.rs` | 424 | O(1) chunk index, emission weights, LM lookups, backoff, end-of-word |
 | `core/lexicon.rs` | 333 | §8.6: shared Devanagari FST word-knowledge automaton |
@@ -1966,10 +1966,10 @@ Single-thread desktop query latency after E4 is **0.718 ms mean** (`p50 0.661 ms
 | `core/holdout.rs` | 66 | held-out split helper (§12.1) |
 | `core/context.rs` | 51 | user bigram re-ranking |
 | `core/types.rs` | 23 | shared learning/corpus types |
-| `core/reranker_weights.rs` | 22 | `DENSE_DIM = 45`, `HASH_SIZE`, heuristic weights (`LM_W`, `VOCAB_W`, `GAMMA`) |
-| `bin/train/train.rs` | 1,263 | full pipeline (`--smoke`, Phase 3 balanced unified trainer, Phase 4 lexicon-preserving prune) |
+| `core/reranker_weights.rs` | 22 | `DENSE_DIM = 49`, `HASH_SIZE`, heuristic weights (`LM_W`, `VOCAB_W`, `GAMMA`) |
+| `bin/train/train.rs` | 1,394 | full pipeline (`--smoke`, Phase 1b eng/NE EM, Phase 3 3-way trainer, Phase 4 prune) |
 | `bin/evaluate/*` | 1,531 | `eval_stratified.rs` (782), `eval_langs.rs` (500), `eval_session.rs` (249) |
-| `bin/build/*` | 1,480 | `prepare_pairs.rs` (319), `probe_model.rs` (257), `calibrate_blend.rs` (233), `quantize_model.rs` (183), `build_lexicon.rs` (170), `prune_lm.rs` (165), `repack_model.rs` (153) |
+| `bin/build/*` | 1,534 | `prepare_pairs.rs` (319), `probe_model.rs` (273), `calibrate_blend.rs` (237), `quantize_model.rs` (183), `build_lexicon.rs` (170), `prune_lm.rs` (165), `repack_model.rs` (153) |
 
 Tests: `tests/accuracy_regression.rs`, `tests/fuzzy_behavior.rs`, plus 118
 module tests (`cargo test --release --lib`).

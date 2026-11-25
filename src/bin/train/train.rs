@@ -93,6 +93,43 @@ struct Record {
     /// Language of the pair (ISO 639-3, from `prepare_pairs`); empty if unknown.
     #[serde(default)]
     lang: String,
+    #[serde(default)]
+    source: String,
+}
+
+fn is_english_ne_pair(roman: &str, dev: &str, source: &str) -> bool {
+    if source == "Wikidata" {
+        return true;
+    }
+    let has_nep_suffix = [
+        "haru", "bata", "sanga", "dekhi", "bhitra", "mathi", "pachhi", "lai",
+    ]
+    .iter()
+    .any(|s| roman.ends_with(s));
+    if has_nep_suffix {
+        return false;
+    }
+    let has_eng_dev = dev
+        .chars()
+        .any(|c| matches!(c, 'ट' | 'ठ' | 'ड' | 'ढ' | 'ऑ' | 'ॅ'))
+        || (roman.contains('v') && dev.contains('भ'));
+    if !has_eng_dev {
+        return false;
+    }
+    let has_strong_eng = roman
+        .bytes()
+        .any(|b| matches!(b, b'f' | b'z' | b'q' | b'x'))
+        || (roman.contains('v') && dev.contains('भ'))
+        || [
+            "tion", "sion", "ment", "ck", "qu", "ph", "oo", "ee", "ea", "oa", "ll", "pp", "dd",
+            "ss",
+        ]
+        .iter()
+        .any(|p| roman.contains(p));
+    let has_nep_digraph = ["bh", "dh", "gh", "chh", "jh", "kh", "haru"]
+        .iter()
+        .any(|p| roman.contains(p));
+    has_strong_eng && !has_nep_digraph
 }
 
 fn default_weight() -> u32 {
@@ -383,7 +420,7 @@ fn main() -> Result<()> {
     // Read every pair before training anything: the reranker's pairs and its
     // held-out dev set are chosen first, so they can be kept out of EM/LM.
     let f = File::open(&pairs_file).context("open pairs file")?;
-    let mut rows: Vec<((String, String), u32, String)> = Vec::new();
+    let mut rows: Vec<((String, String), u32, String, String)> = Vec::new();
     for line in BufReader::new(f).lines().map_while(Result::ok) {
         let t = line.trim();
         if t.is_empty() {
@@ -393,18 +430,13 @@ fn main() -> Result<()> {
             let eng = rec.english.trim().to_ascii_lowercase();
             let nat = rec.native.trim().to_string();
             if !eng.is_empty() && !nat.is_empty() {
-                rows.push(((eng, nat), rec.weight, rec.lang));
+                rows.push(((eng, nat), rec.weight, rec.lang, rec.source));
                 if limit.is_some_and(|lim| rows.len() >= lim) {
                     break;
                 }
             }
         }
     }
-    // Uniform order.  Pair files arrive one language after another (the
-    // upstream releases are per language), and every slice below -- the
-    // reranker's "first N", the dev "tail" -- must sample all of them.  The
-    // reranker was once trained on the first 500k rows of a Hindi-then-Nepali
-    // file: Hindi only, while its vocabulary, dev set and test were Nepali.
     rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
     // The ranking is conditioned on these languages (sorted, so the index of a
     // language is stable for a given data set); none if the file has no tags.
@@ -421,10 +453,12 @@ fn main() -> Result<()> {
     let mut raw_pairs: Vec<(String, String)> = Vec::with_capacity(rows.len());
     let mut pair_weights: Vec<u32> = Vec::with_capacity(rows.len());
     let mut pair_lang: Vec<Option<u8>> = Vec::with_capacity(rows.len());
-    for (pair, weight, lang) in rows {
+    let mut pair_source: Vec<String> = Vec::with_capacity(rows.len());
+    for (pair, weight, lang, source) in rows {
         raw_pairs.push(pair);
         pair_weights.push(weight);
         pair_lang.push(langs.iter().position(|l| *l == lang).map(|i| i as u8));
+        pair_source.push(source);
     }
     let count = raw_pairs.len();
     if !langs.is_empty() {
@@ -545,6 +579,72 @@ fn main() -> Result<()> {
         translit_model.chunks.len()
     );
 
+    // Phase 1b: compact English/NE statistical sub-model trained exclusively
+    // on clean English/Wikidata pairs from `em_range` (bigram LM only, ~0.5 MB).
+    let eng_model: Option<akshar_ime::core::translit_model::TranslitModel> = {
+        let eng_t0 = Instant::now();
+        let eng_cache_path = em_cache.as_deref().map(|p| p.with_extension("eng.cache"));
+        let eng_key = format!("eng:{em_key}");
+        let cached_eng = eng_cache_path.as_deref().and_then(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            let (key, m): (String, akshar_ime::core::translit_model::TranslitModel) =
+                bincode::deserialize(&bytes).ok()?;
+            (key == eng_key).then_some(m)
+        });
+        if let Some(mut m) = cached_eng {
+            m.build_trigram_index();
+            println!(
+                "Loaded English/NE EM sub-model from cache (aksharas: {}, chunks: {}).",
+                m.aksharas.len(),
+                m.chunks.len()
+            );
+            Some(m)
+        } else {
+            let mut eng_trainer = Trainer::new();
+            let mut n_eng = 0usize;
+            for i in em_range.clone() {
+                let (rom, dev) = &raw_pairs[i];
+                if is_english_ne_pair(rom, dev, &pair_source[i]) {
+                    let w = if pair_source[i] == "Wikidata" {
+                        5.0
+                    } else {
+                        1.0
+                    };
+                    eng_trainer.add_pair_weighted(rom, dev, w);
+                    n_eng += 1;
+                }
+            }
+            if n_eng >= 200 {
+                let eng_cfg = TrainerConfig {
+                    iterations: iterations.min(8),
+                    limit: None,
+                    seed_from_aligner: true,
+                    ..Default::default()
+                };
+                let mut m = eng_trainer.finalize(&eng_cfg);
+                // Keep bigram + unigram LM only to hold size under ~0.6 MB.
+                m.trigram_keys.clear();
+                m.trigrams.clear();
+                m.trigram_backoff.clear();
+                m.build_trigram_index();
+                println!(
+                    "English/NE EM trained on {n_eng} pairs in {:.2?} (aksharas: {}, chunks: {}).",
+                    eng_t0.elapsed(),
+                    m.aksharas.len(),
+                    m.chunks.len()
+                );
+                if let Some(p) = eng_cache_path.as_deref() {
+                    if let Ok(bytes) = bincode::serialize(&(&eng_key, &m)) {
+                        let _ = std::fs::write(p, bytes);
+                    }
+                }
+                Some(m)
+            } else {
+                None
+            }
+        }
+    };
+
     // Phase 2: word knowledge.  The per-language lexicon (build_lexicon) is
     // both the frequency source and the decoding dictionary; without one the
     // vocabulary is counted from the single running-text corpus as before.
@@ -649,10 +749,22 @@ fn main() -> Result<()> {
         freq: &vocab_freq,
         ranks: &ranks,
     };
+    let eng_decoder = eng_model.as_ref().map(|m| {
+        ModelDecoder::with_config(
+            m.clone(),
+            DecoderConfig {
+                beam_width: 16,
+                ..DecoderConfig::default()
+            },
+        )
+    });
     let phonetic_index = match &lexicon {
         Some(lex) => {
             let entries = lex.entries();
-            PhoneticKeyIndex::build(entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())), 8)
+            PhoneticKeyIndex::build(
+                entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())),
+                12,
+            )
         }
         None => PhoneticKeyIndex::new(),
     };
@@ -676,6 +788,7 @@ fn main() -> Result<()> {
             &decoder,
             Some(dict),
             &phonetic_index,
+            eng_decoder.as_ref(),
             RERANK_DECODE_DEPTH,
         );
         let (order, heur, heur_rank) = rank_candidates(&cands, counts);
@@ -859,6 +972,8 @@ fn main() -> Result<()> {
     init_dense[34] = 0.8; // kappa_exact
     init_dense[37] = 0.8; // matra_fidelity
     init_dense[44] = 0.1; // is_decoder
+    init_dense[47] = 0.15; // eng_emit_advantage
+    init_dense[48] = 0.25; // eng_advantage_x_ortho
     let mut weights = Weights {
         dense: init_dense,
         dense_g2: vec![1.0; DENSE_DIM],
@@ -934,37 +1049,52 @@ fn main() -> Result<()> {
     const BATCH_SIZE: usize = 100_000;
     const LR0: f64 = 0.05;
     const LR_FINAL_FRACTION: f64 = 0.1;
-    // Share of training lists shown WITHOUT their language, so the shared
-    // weights also rank well on their own (language "auto").
+    // Keep Daumé feature-augmentation dropout at 0.2 so `dense_lang_weights[0]` +
+    // language-tagged sparse slots act as a regularized residual ensemble over shared weights.
     const LANG_DROPOUT: f64 = 0.2;
+    let lang_dropout = LANG_DROPOUT;
     let mut dropout_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x6c61_6e67);
-    // Build a 50/50 balanced Phase-3 training index list so attested Nepali
-    // lexicon words (~7% of raw Aksharantar) are not swamped 13:1 by OOV mined pairs.
+    // Build a 3-way balanced Phase-3 pool (50% attested Nepali, 40% OOV native,
+    // 10% clean English/NE pairs) so core Nepali freq/LM stays crisp while NEs get trained.
     let mut train_indices: Vec<usize> = (0..num_train_pairs).collect();
     if let Some(ref lex) = lexicon {
         let mut att: Vec<usize> = Vec::new();
-        let mut oov: Vec<usize> = Vec::new();
+        let mut oov_nat: Vec<usize> = Vec::new();
+        let mut eng_ne: Vec<usize> = Vec::new();
         for (i, pair) in raw_pairs.iter().enumerate().take(num_train_pairs) {
-            if lex.level(&pair.1, None) > 0 {
+            if is_english_ne_pair(&pair.0, &pair.1, &pair_source[i]) {
+                eng_ne.push(i);
+            } else if lex.level(&pair.1, None) > 0 {
                 att.push(i);
             } else {
-                oov.push(i);
+                oov_nat.push(i);
             }
         }
-        if !att.is_empty() && !oov.is_empty() {
-            let half = (num_train_pairs / 2).min(oov.len());
-            let mut bal = Vec::with_capacity(half * 2);
-            for j in 0..half {
+        if !att.is_empty() && !oov_nat.is_empty() && !eng_ne.is_empty() {
+            let target = num_train_pairs;
+            let n_att = target * 50 / 100;
+            let n_nat = target * 40 / 100;
+            let n_eng = target - n_att - n_nat;
+            let mut bal = Vec::with_capacity(target);
+            for j in 0..n_att {
                 bal.push(att[j % att.len()]);
-                bal.push(oov[j]);
+            }
+            for j in 0..n_nat {
+                bal.push(oov_nat[j % oov_nat.len()]);
+            }
+            for j in 0..n_eng {
+                bal.push(eng_ne[j % eng_ne.len()]);
             }
             use rand::seq::SliceRandom;
             bal.shuffle(&mut dropout_rng);
             println!(
-                "Balanced Phase-3 pool: {} attested (from {} unique) + {} OOV = {} pairs",
-                half,
+                "Balanced Phase-3 pool: {} attested ({} unique) + {} native-OOV ({} unique) + {} eng/NE ({} unique) = {} pairs",
+                n_att,
                 att.len(),
-                half,
+                n_nat,
+                oov_nat.len(),
+                n_eng,
+                eng_ne.len(),
                 bal.len()
             );
             train_indices = bal;
@@ -988,7 +1118,7 @@ fn main() -> Result<()> {
         let jobs: Vec<(usize, Option<u8>)> = range
             .map(|bi| {
                 let i = train_indices[bi];
-                let keep = !rand::Rng::gen_bool(&mut dropout_rng, LANG_DROPOUT);
+                let keep = !rand::Rng::gen_bool(&mut dropout_rng, lang_dropout);
                 (i, pair_lang[i].filter(|_| keep))
             })
             .collect();
@@ -1208,6 +1338,7 @@ fn main() -> Result<()> {
     unified.langs = langs;
     unified.dense_lang_weights = weights.lang;
     unified.lexicon = lexicon.as_ref().map(|l| l.to_data());
+    unified.eng_translit = eng_model;
     unified
         .save(&out_path)
         .map_err(|e| anyhow::anyhow!("save unified model: {e}"))?;

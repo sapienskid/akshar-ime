@@ -6,7 +6,7 @@
 // scale) live only in data/akshar.model. They used to be duplicated here as
 // compiled-in constants; they are gone because they went stale silently.
 
-pub const DENSE_DIM: usize = 45;
+pub const DENSE_DIM: usize = 49;
 pub const HASH_SIZE: usize = 1048576;
 
 /// Dequantisation scale for the container's i8 sparse table. The trained value

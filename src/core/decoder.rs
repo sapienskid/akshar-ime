@@ -90,6 +90,10 @@ pub struct DecodedCandidate {
     pub emit: f64,
     /// Sum of LM weights (word-start + bigram + trigram), unscaled.
     pub lm: f64,
+    /// English/NE sub-model emission cost (0.0 when unused).
+    pub eng_emit: f64,
+    /// English/NE sub-model LM cost (0.0 when unused).
+    pub eng_lm: f64,
     /// Number of aksharas in the candidate.
     pub akshara_count: usize,
     /// Provenance bitmask of candidate sources (`SRC_*`).
@@ -425,6 +429,8 @@ impl ModelDecoder {
                 dev,
                 emit,
                 lm,
+                eng_emit: 0.0,
+                eng_lm: 0.0,
                 akshara_count,
                 source_flags: SRC_DECODER,
             })
@@ -579,6 +585,8 @@ impl ModelDecoder {
                 dev,
                 emit: h.emit,
                 lm: h.lm + eow,
+                eng_emit: 0.0,
+                eng_lm: 0.0,
                 akshara_count,
                 source_flags: SRC_DECODER,
             });
@@ -649,6 +657,21 @@ impl ModelDecoder {
         if akshara_count == 0 {
             return (30.0, 30.0, 0);
         }
+        let (emit, lm) = self.score_aksharas_with_table(roman, chunk_tbl, &aks_strs);
+        (emit, lm, akshara_count)
+    }
+
+    /// Score pre-segmented aksharas `(roman, aks_strs)` under this model using [`QueryChunkTable`].
+    pub fn score_aksharas_with_table(
+        &self,
+        roman: &str,
+        chunk_tbl: &QueryChunkTable,
+        aks_strs: &[String],
+    ) -> (f64, f64) {
+        let akshara_count = aks_strs.len();
+        if akshara_count == 0 {
+            return (30.0, 30.0);
+        }
         let ids: Vec<Option<u32>> = aks_strs.iter().map(|a| self.model.akshara_id(a)).collect();
 
         // 1. Kneser-Ney akshara LM cost.
@@ -672,7 +695,7 @@ impl ModelDecoder {
         // 2. Viterbi emission cost -log P(roman | aks) using precomputed chunk IDs.
         let m = chunk_tbl.m;
         if m == 0 || !roman.is_ascii() {
-            return (15.0, lm, akshara_count);
+            return (15.0, lm);
         }
         let mut stack_prev = [f64::INFINITY; 64];
         let mut stack_cur = [f64::INFINITY; 64];
@@ -728,7 +751,7 @@ impl ModelDecoder {
         } else {
             (m as f64) * 2.0 + 4.0
         };
-        (emit, lm, akshara_count)
+        (emit, lm)
     }
 
     /// Score an arbitrary candidate `(roman, dev)` under the generative model's

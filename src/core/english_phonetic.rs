@@ -18,6 +18,25 @@
 //    - Context-dependent softening of 'c' and 'g' before front vowels (e, i, y)
 //    - Nepali phonotactic conventions ('v' -> 'भ', 't'/'d' -> retroflex 'ट'/'ड', 'x' -> 'क्स')
 
+/// Returns true when stripping a trailing `"le"` leaves an English orthographic
+/// stem (`-lle`, `-ble`, `-dle`, `-gle`, `-kle`, `-ple`, `-tle`, `-zle`, `-dale`,
+/// `-vale`, `-oole`) rather than a Nepali stem + ergative `"ले"`.
+pub(crate) fn is_english_le_stem(stem: &str) -> bool {
+    let sb = stem.as_bytes();
+    let Some(&last) = sb.last() else {
+        return false;
+    };
+    if matches!(last, b'l' | b'b' | b'd' | b'g' | b'k' | b'p' | b't' | b'z') {
+        return true;
+    }
+    stem.ends_with("da")
+        || stem.ends_with("va")
+        || stem.ends_with("oo")
+        || stem.ends_with("ai")
+        || stem.ends_with("ea")
+        || stem.ends_with("oi")
+}
+
 /// Transduces an arbitrary English word into Devanagari transliteration candidates.
 ///
 /// Returns high-confidence phonetic candidates ordered by orthographic likelihood.
@@ -57,6 +76,9 @@ pub fn english_to_devanagari(word: &str) -> Vec<String> {
     for &(post, dev_post) in postpositions {
         if lower.ends_with(post) && lower.len() > post.len() + 2 {
             let stem = &lower[..lower.len() - post.len()];
+            if post == "le" && is_english_le_stem(stem) {
+                continue;
+            }
             let stem_cands = transduce_word(stem);
             for sc in stem_cands {
                 let full = format!("{}{}", sc, dev_post);
@@ -172,6 +194,22 @@ fn transduce_stem(word: &str) -> Vec<String> {
         ("ish", &["िस"]),
         ("ous", &["स"]),
         ("ful", &["फुल"]),
+        // Common English place / surname endings (AK-NEF / loanwords).
+        ("ville", &["भिल", "विल"]),
+        ("dale", &["डेल"]),
+        ("vale", &["भेल", "वेल"]),
+        ("field", &["फिल्ड", "फील्ड"]),
+        ("ford", &["फोर्ड"]),
+        ("wood", &["वुड"]),
+        ("land", &["ल्यान्ड", "ल्याण्ड"]),
+        ("stone", &["स्टोन"]),
+        ("bridge", &["ब्रिज"]),
+        ("burgh", &["बर्ग"]),
+        ("borough", &["बरो"]),
+        ("mond", &["मण्ड", "मन्ड"]),
+        ("ton", &["टन"]),
+        ("son", &["सन"]),
+        ("ley", &["ली"]),
     ];
 
     for &(suf, dev_sufs) in SUFFIXES {
@@ -225,42 +263,73 @@ fn transduce_base(word: &str) -> Vec<String> {
         }
     }
 
-    // 1. Check classic silent 'e' pattern: C + V + C + e at stem end (side, plate, bike, home, tube, chrome, drive)
+    // 1. Check classic silent 'e' patterns:
+    //    (a) C + V + C + e (side, plate, bike, home, lake, tube, chrome, drive)
+    //    (b) C + VV + C + e (poole, moore, greene, keene, boone, claire)
     if word.ends_with('e') && n >= 4 {
-        let vowel = chars[n - 3];
         let coda = chars[n - 2];
-        let pre_vowel = chars[n - 4];
-        if is_vowel(vowel) && !is_vowel(coda) && !is_vowel(pre_vowel) {
-            let onset_str: String = chars[..n - 3].iter().collect();
-            if let Some(onset_dev) = map_onset(&onset_str) {
-                let coda_dev = match coda {
-                    'c' => Some("स"),
-                    'g' => Some("ज"),
-                    other => map_coda(other),
-                };
-                if let Some(coda_dev) = coda_dev {
-                    let mut out = Vec::new();
-                    match vowel {
-                        'i' | 'y' => {
-                            out.push(format!("{}ाइ{}", onset_dev, coda_dev));
-                            out.push(format!("{}ाय{}", onset_dev, coda_dev));
+        if !is_vowel(coda) {
+            let coda_dev = match coda {
+                'c' => Some("स"),
+                'g' => Some("ज"),
+                other => map_coda(other),
+            };
+            if let Some(coda_dev) = coda_dev {
+                // (b) Double vowel or digraph before coda + e (poole, moore, claire)
+                if n >= 5 && is_vowel(chars[n - 3]) && is_vowel(chars[n - 4]) {
+                    let onset_str: String = chars[..n - 4].iter().collect();
+                    if let Some(onset_dev) = map_onset(&onset_str) {
+                        let vv = (chars[n - 4], chars[n - 3]);
+                        let mut out = Vec::new();
+                        match vv {
+                            ('o', 'o') => {
+                                out.push(format!("{}\u{0942}{}", onset_dev, coda_dev));
+                                out.push(format!("{}\u{0941}{}", onset_dev, coda_dev));
+                            }
+                            ('e', 'e') | ('e', 'a') => {
+                                out.push(format!("{}\u{0940}{}", onset_dev, coda_dev));
+                                out.push(format!("{}\u{093F}{}", onset_dev, coda_dev));
+                            }
+                            ('a', 'i') | ('a', 'y') => {
+                                out.push(format!("{}\u{0947}य{}", onset_dev, coda_dev));
+                                out.push(format!("{}\u{0947}{}", onset_dev, coda_dev));
+                            }
+                            _ => {}
                         }
-                        'a' => {
-                            out.push(format!("{}\u{0947}{}", onset_dev, coda_dev));
+                        if !out.is_empty() {
+                            return out;
                         }
-                        'o' => {
-                            out.push(format!("{}\u{094B}{}", onset_dev, coda_dev));
-                        }
-                        'u' => {
-                            out.push(format!("{}्यु{}", onset_dev, coda_dev));
-                        }
-                        'e' => {
-                            out.push(format!("{}ी{}", onset_dev, coda_dev));
-                        }
-                        _ => {}
                     }
-                    if !out.is_empty() {
-                        return out;
+                }
+                // (a) C + V + C + e
+                let vowel = chars[n - 3];
+                let pre_vowel = chars[n - 4];
+                if is_vowel(vowel) && !is_vowel(pre_vowel) {
+                    let onset_str: String = chars[..n - 3].iter().collect();
+                    if let Some(onset_dev) = map_onset(&onset_str) {
+                        let mut out = Vec::new();
+                        match vowel {
+                            'i' | 'y' => {
+                                out.push(format!("{}ाइ{}", onset_dev, coda_dev));
+                                out.push(format!("{}ाय{}", onset_dev, coda_dev));
+                            }
+                            'a' => {
+                                out.push(format!("{}\u{0947}{}", onset_dev, coda_dev));
+                            }
+                            'o' => {
+                                out.push(format!("{}\u{094B}{}", onset_dev, coda_dev));
+                            }
+                            'u' => {
+                                out.push(format!("{}्यु{}", onset_dev, coda_dev));
+                            }
+                            'e' => {
+                                out.push(format!("{}ी{}", onset_dev, coda_dev));
+                            }
+                            _ => {}
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
                     }
                 }
             }
@@ -574,6 +643,25 @@ fn transduce_base(word: &str) -> Vec<String> {
             continue;
         }
 
+        // Scottish/Irish surname prefix "mc" (mckay -> म्याक्काइ, mcpherson -> म्याकफर्सन)
+        if i == 0 && rem.starts_with("mc") && n > 2 && !is_vowel(chars[2]) {
+            tokens.push("म्याक");
+            i += 2;
+            continue;
+        }
+        // Collapse doubled English consonants before emission (sheppard -> शेपर्ड, torrance -> टोरेन्स)
+        if i + 1 < n
+            && chars[i] == chars[i + 1]
+            && matches!(
+                chars[i],
+                'b' | 'c' | 'd' | 'f' | 'g' | 'l' | 'm' | 'n' | 'p' | 'r' | 's' | 't' | 'z'
+            )
+            && !(chars[i] == 'c' && i + 2 < n && matches!(chars[i + 2], 'e' | 'i' | 'y'))
+        {
+            i += 1;
+            continue;
+        }
+
         // Single consonants
         let c = chars[i];
         if c == 'c' {
@@ -695,6 +783,9 @@ fn transduce_base(word: &str) -> Vec<String> {
         if c == 'a' {
             if i == 0 {
                 tokens.push("ए");
+            } else if i + 2 < n && !is_vowel(chars[i + 1]) && matches!(chars[i + 2], 'e' | 'i') {
+                // Open syllable 'a' before single consonant + e/i (baker -> बेकर, mason -> मेसन, stadium)
+                tokens.push("े");
             } else {
                 tokens.push("ा");
             }
@@ -723,8 +814,10 @@ fn transduce_base(word: &str) -> Vec<String> {
         if c == 'o' {
             if i == 0 {
                 tokens.push("अ");
-            } else if i + 1 < n && matches!(chars[i + 1], 'x' | 't' | 'p' | 'k' | 'c' | 'g' | 's') {
-                // Short 'o' before coda stops/sibilants (fox, box, hot, top, hospital, cost) retains inherent vowel
+            } else if i + 1 < n
+                && matches!(chars[i + 1], 'x' | 't' | 'p' | 'k' | 'c' | 'g' | 's' | 'r')
+            {
+                // Short 'o' before coda stops/sibilants/r (fox, top, forest, hospital, cost) retains inherent vowel
             } else {
                 tokens.push("ो");
             }
@@ -734,6 +827,11 @@ fn transduce_base(word: &str) -> Vec<String> {
         if c == 'u' {
             if i == 0 {
                 tokens.push("यु");
+            } else if i + 1 < n
+                && matches!(chars[i + 1], 't' | 'p' | 'b' | 'n' | 'm' | 's' | 'g')
+                && (i + 2 == n || !is_vowel(chars[i + 2]))
+            {
+                // Closed short 'u' (coconut -> कोकोनट, club, sun, cup) retains inherent vowel
             } else {
                 tokens.push("ु");
             }
@@ -744,12 +842,22 @@ fn transduce_base(word: &str) -> Vec<String> {
         i += 1;
     }
 
+    let mut out = Vec::with_capacity(2);
     let cand = assemble_tokens(&tokens);
     if !cand.is_empty() {
-        vec![cand]
-    } else {
-        Vec::new()
+        out.push(cand);
     }
+    // Also offer long-ū variant when word contains "oo" (poole, newton, luna)
+    if word.contains("oo") && tokens.contains(&"ु") {
+        let alt: String = tokens
+            .iter()
+            .map(|&t| if t == "ु" { "ू" } else { t })
+            .collect();
+        if !alt.is_empty() && !out.contains(&alt) {
+            out.push(alt);
+        }
+    }
+    out
 }
 
 fn assemble_tokens(tokens: &[&'static str]) -> String {

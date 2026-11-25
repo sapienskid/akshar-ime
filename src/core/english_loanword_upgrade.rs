@@ -165,8 +165,48 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
     }
 
     for b in s.bytes() {
-        if matches!(b, b'f' | b'z' | b'q') {
+        if matches!(b, b'f' | b'z' | b'q' | b'x') {
             score += 0.30;
+        } else if b == b'v' {
+            score += 0.25;
+        }
+    }
+
+    // Doubled English consonants (ll, tt, pp, dd, cc, ff, rr, ss, nn, mm) and
+    // classic English surname/toponym suffixes.
+    let bytes = s.as_bytes();
+    if bytes.windows(2).any(|w| {
+        w[0] == w[1]
+            && matches!(
+                w[0],
+                b'b' | b'c' | b'd' | b'f' | b'g' | b'l' | b'm' | b'n' | b'p' | b'r' | b's' | b't'
+            )
+    }) {
+        score += 0.20;
+    }
+    for (pat, w) in [
+        ("ville", 0.45f32),
+        ("dale", 0.35),
+        ("field", 0.40),
+        ("ford", 0.35),
+        ("wood", 0.35),
+        ("stone", 0.35),
+        ("burgh", 0.45),
+        ("borough", 0.50),
+        ("ton", 0.20),
+        ("mond", 0.25),
+    ] {
+        if s.contains(pat) {
+            score += w;
+        }
+    }
+    if bytes.len() >= 4 && bytes[bytes.len() - 1] == b'e' {
+        let coda = bytes[bytes.len() - 2];
+        let v = bytes[bytes.len() - 3];
+        if !matches!(coda, b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h')
+            && matches!(v, b'a' | b'e' | b'i' | b'o' | b'u')
+        {
+            score += 0.20;
         }
     }
 
@@ -193,6 +233,9 @@ pub fn split_nepali_suffix(input: &str) -> Option<(&str, &'static str, &'static 
         if input.len() >= suf_rom.len() + 3 && input.ends_with(suf_rom) {
             let stem_len = lower_bytes.len() - suf_rom.len();
             let stem = &input[..stem_len];
+            if suf_rom == "le" && crate::core::english_phonetic::is_english_le_stem(stem) {
+                continue;
+            }
             return Some((stem, suf_rom, suf_dev));
         }
     }
@@ -207,9 +250,10 @@ pub fn generate_english_and_codemixed_candidates(roman: &str) -> Vec<EnglishCand
 
     let mut results = Vec::new();
     let ortho_score = english_orthographic_score(&clean);
+    let suf_split = split_nepali_suffix(&clean);
+    let long_nepali_suffix = suf_split.is_some_and(|(_, suf_rom, _)| suf_rom.len() >= 3);
 
-    // 1. Suffix detachment for agglutinative code-mixing (e.g. facebookma, linkharulai, driverle)
-    if let Some((stem, _suf_rom, suf_dev)) = split_nepali_suffix(&clean) {
+    let push_suffix_cands = |results: &mut Vec<EnglishCandidate>, stem: &str, suf_dev: &str| {
         let mut stem_cands = Vec::new();
         for s in crate::core::english_phonetic::english_to_devanagari(stem) {
             if !stem_cands.contains(&s) {
@@ -221,7 +265,6 @@ pub fn generate_english_and_codemixed_candidates(roman: &str) -> Vec<EnglishCand
                 stem_cands.push(s);
             }
         }
-
         for (idx, stem_dev) in stem_cands.into_iter().enumerate() {
             let combined = format!("{}{}", stem_dev, suf_dev);
             let conf = (0.75 - (idx as f32) * 0.05 + 0.15 * ortho_score).clamp(0.40, 0.90);
@@ -231,6 +274,13 @@ pub fn generate_english_and_codemixed_candidates(roman: &str) -> Vec<EnglishCand
                 english_stem: stem.to_string(),
                 nepali_suffix_devanagari: suf_dev.to_string(),
             });
+        }
+    };
+
+    // 1. Long Nepali productive suffixes (-harulai, -bata, -dekhi, -sanga, -bhitra, etc.)
+    if long_nepali_suffix {
+        if let Some((stem, _, suf_dev)) = suf_split {
+            push_suffix_cands(&mut results, stem, suf_dev);
         }
     }
 
@@ -271,6 +321,14 @@ pub fn generate_english_and_codemixed_candidates(roman: &str) -> Vec<EnglishCand
             english_stem: clean.clone(),
             nepali_suffix_devanagari: String::new(),
         });
+    }
+
+    // 3. Short 2-char suffixes (-ko, -ka, -ki, -ma, -le) come after full-word English
+    //    so names ending in -ma/-ko/-le (oklahoma, danville) do not get clobbered.
+    if !long_nepali_suffix {
+        if let Some((stem, _, suf_dev)) = suf_split {
+            push_suffix_cands(&mut results, stem, suf_dev);
+        }
     }
 
     results

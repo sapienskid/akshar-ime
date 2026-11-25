@@ -231,6 +231,8 @@ pub fn hash_string(s: &str) -> u32 {
 pub struct QueryListContext {
     pub min_emit: f64,
     pub min_lm: f64,
+    pub min_eng_emit: f64,
+    pub min_eng_lm: f64,
     pub max_log_freq: f64,
     pub r_lower: String,
     pub r_key: String,
@@ -247,6 +249,8 @@ impl QueryListContext {
     ) -> Self {
         let mut min_emit = f64::INFINITY;
         let mut min_lm = f64::INFINITY;
+        let mut min_eng_emit = f64::INFINITY;
+        let mut min_eng_lm = f64::INFINITY;
         let mut max_log_freq = 0.0f64;
         for c in cands {
             if c.emit.is_finite() {
@@ -254,6 +258,14 @@ impl QueryListContext {
             }
             if c.lm.is_finite() {
                 min_lm = min_lm.min(c.lm);
+            }
+            if c.eng_emit > 0.0 || c.eng_lm > 0.0 {
+                if c.eng_emit.is_finite() {
+                    min_eng_emit = min_eng_emit.min(c.eng_emit);
+                }
+                if c.eng_lm.is_finite() {
+                    min_eng_lm = min_eng_lm.min(c.eng_lm);
+                }
             }
             let lf = (1.0 + counts.count(&c.dev)).ln();
             if lf > max_log_freq {
@@ -265,6 +277,12 @@ impl QueryListContext {
         }
         if !min_lm.is_finite() {
             min_lm = 0.0;
+        }
+        if !min_eng_emit.is_finite() {
+            min_eng_emit = 0.0;
+        }
+        if !min_eng_lm.is_finite() {
+            min_eng_lm = 0.0;
         }
         let r_lower = roman.to_ascii_lowercase();
         let r_key = crate::core::phonetic_key::collapse_key(&r_lower);
@@ -280,6 +298,8 @@ impl QueryListContext {
         Self {
             min_emit,
             min_lm,
+            min_eng_emit,
+            min_eng_lm,
             max_log_freq,
             r_lower,
             r_key,
@@ -447,6 +467,18 @@ fn extract_dense_features_with_ctx_and_key(
     feats[42] = f64::from(u8::from((c.source_flags & SRC_MORPH) != 0));
     feats[43] = f64::from(u8::from(is_eng));
     feats[44] = f64::from(u8::from((c.source_flags & SRC_DECODER) != 0));
+    let has_eng_model = c.eng_emit > 0.0 || c.eng_lm > 0.0;
+    // Gate eng_translit dense features strictly to English-orthography queries
+    // using within-query relative margins so Nepali/Indic ranking stays crisp.
+    let eng_query = has_eng_model && ctx.eng_ortho >= 0.15;
+    let r_len_f = r_len.max(1) as f64;
+    let ak_len_f = c.akshara_count.max(1) as f64;
+    if eng_query {
+        feats[45] = (c.eng_emit - ctx.min_eng_emit).max(0.0) / r_len_f;
+        feats[46] = (c.eng_lm - ctx.min_eng_lm).max(0.0) / ak_len_f;
+        feats[47] = (c.emit - c.eng_emit) / r_len_f;
+        feats[48] = feats[47] * ctx.eng_ortho;
+    }
     feats
 }
 
@@ -1009,6 +1041,10 @@ pub fn feature_names() -> [&'static str; DENSE_DIM] {
         "is_morph",
         "is_english",
         "is_decoder",
+        "eng_emit_per_roman",
+        "eng_lm_per_akshara",
+        "eng_emit_advantage",
+        "eng_advantage_x_ortho",
     ]
 }
 

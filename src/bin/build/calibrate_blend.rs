@@ -133,6 +133,7 @@ fn main() -> Result<()> {
     let mut valid = PathBuf::from("data/pairs/valid.jsonl");
     let mut out: Option<PathBuf> = None;
     let mut threads = 6usize;
+    let mut all_valid = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().with_context(|| format!("value for {a}"));
@@ -141,8 +142,11 @@ fn main() -> Result<()> {
             "--valid" => valid = PathBuf::from(val()?),
             "--out" => out = Some(PathBuf::from(val()?)),
             "--threads" => threads = val()?.parse::<usize>()?.max(1),
+            "--all-valid" => all_valid = true,
             "-h" | "--help" => {
-                println!("calibrate_blend --model p [--valid p] [--out p] [--threads 6]");
+                println!(
+                    "calibrate_blend --model p [--valid p] [--out p] [--threads 6] [--all-valid]"
+                );
                 return Ok(());
             }
             other => anyhow::bail!("unknown argument: {other}"),
@@ -162,7 +166,7 @@ fn main() -> Result<()> {
             continue;
         }
         let r: Record = serde_json::from_str(&line).context("bad record")?;
-        if matches!(r.source.as_str(), "AK-Freq" | "AK-Uni" | "Dakshina") {
+        if all_valid || matches!(r.source.as_str(), "AK-Freq" | "AK-Uni" | "Dakshina") {
             cases.push(r);
         }
     }

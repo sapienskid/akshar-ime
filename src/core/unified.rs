@@ -30,12 +30,10 @@ pub const UNIFIED_MAGIC: [u8; 4] = *b"AKSH";
 ///       (language-conditioned ranking; see `reranker::LangCond`)
 ///   v8  adds the per-language lexicon automaton (`core::lexicon`), which
 ///       replaces `vocab_freq` (left empty) as frequency source and dictionary
+///   v9  adds optional compact English/NE `eng_translit` sub-model (`Option<TranslitModel>`)
 ///
-/// v1-v7 still load (bigrams dropped; v4 falls back to the compiled-in
-/// normalisation constants; v5 loads with empty dense_weights; v6 loads with
-/// no languages, i.e. language-blind ranking; v7 with no lexicon). v8 is what
-/// `save` writes.
-pub const UNIFIED_VERSION: u32 = 8;
+/// v1-v8 still load cleanly. v9 is what `save` writes.
+pub const UNIFIED_VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UnifiedModel {
@@ -84,6 +82,9 @@ pub struct UnifiedModel {
     /// supersedes `vocab_freq`.
     #[serde(default)]
     pub lexicon: Option<crate::core::lexicon::LexiconData>,
+    /// Optional English / Western named-entity EM + bigram sub-model (v9).
+    #[serde(default)]
+    pub eng_translit: Option<TranslitModel>,
 }
 
 /// The v1 container layout, kept only so existing `akshar.model` files still
@@ -118,6 +119,7 @@ impl From<UnifiedModelV1> for UnifiedModel {
             gamma_auto: None,
             gamma_lang: Vec::new(),
             lexicon: None,
+            eng_translit: None,
         }
     }
 }
@@ -152,6 +154,7 @@ impl From<UnifiedModelV2> for UnifiedModel {
             gamma_auto: None,
             gamma_lang: Vec::new(),
             lexicon: None,
+            eng_translit: None,
         }
     }
 }
@@ -213,6 +216,7 @@ impl UnifiedModel {
             gamma_auto: None,
             gamma_lang: Vec::new(),
             lexicon: None,
+            eng_translit: None,
         }
     }
 
@@ -225,6 +229,7 @@ impl UnifiedModel {
         let version =
             peek_version(bytes).ok_or("Invalid magic header: not an Akshar unified model")?;
         let mut model: Self = match version {
+            9 => bincode::deserialize::<UnifiedModelV9>(bytes)?.try_into()?,
             8 => bincode::deserialize::<UnifiedModelV8>(bytes)?.try_into()?,
             7 => bincode::deserialize::<UnifiedModelV7>(bytes)?.try_into()?,
             6 => bincode::deserialize::<UnifiedModelV6>(bytes)?.try_into()?,
@@ -266,6 +271,7 @@ impl UnifiedModel {
                     gamma_auto: None,
                     gamma_lang: Vec::new(),
                     lexicon: None,
+                    eng_translit: None,
                 }
             }
             2 => bincode::deserialize::<UnifiedModelV2>(bytes)?.into(),
@@ -276,18 +282,21 @@ impl UnifiedModel {
             return Err("Invalid magic header: not an Akshar unified model".into());
         }
         model.translit.build_trigram_index();
+        if let Some(ref mut eng) = model.eng_translit {
+            eng.build_trigram_index();
+        }
         Ok(model)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let f = File::create(path)?;
         let mut writer = BufWriter::new(f);
-        bincode::serialize_into(&mut writer, &UnifiedModelV8::from(self))?;
+        bincode::serialize_into(&mut writer, &UnifiedModelV9::from(self))?;
         Ok(())
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        Ok(bincode::serialize(&UnifiedModelV8::from(self))?)
+        Ok(bincode::serialize(&UnifiedModelV9::from(self))?)
     }
 
     pub fn validate(&self) -> bool {
@@ -419,6 +428,7 @@ impl TryFrom<UnifiedModelV4> for UnifiedModel {
             gamma_auto: None,
             gamma_lang: Vec::new(),
             lexicon: None,
+            eng_translit: None,
         })
     }
 }
@@ -530,6 +540,95 @@ impl TryFrom<UnifiedModelV8> for UnifiedModel {
     fn try_from(v: UnifiedModelV8) -> Result<Self, Self::Error> {
         let mut m = UnifiedModel::try_from(v.v7)?;
         m.lexicon = v.lexicon;
+        Ok(m)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v9: v8 fields plus compact English/NE sub-model (`Option<TranslitModel>`)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct EncodedTranslit {
+    version: u32,
+    aksharas: Vec<String>,
+    chunks_enc: Vec<u8>,
+    trigram_keys_enc: Vec<u8>,
+    emissions_enc: Vec<u8>,
+    bigrams_lm_enc: Vec<u8>,
+    trigrams_enc: Vec<u8>,
+    backoff_enc: Vec<u8>,
+    unigram_kn_enc: Vec<u8>,
+    word_start_enc: Vec<u8>,
+    trigram_backoff_enc: Vec<u8>,
+}
+
+impl From<&TranslitModel> for EncodedTranslit {
+    fn from(t: &TranslitModel) -> Self {
+        Self {
+            version: t.version,
+            aksharas: t.aksharas.clone(),
+            chunks_enc: codec::encode_chunks(&t.chunks),
+            trigram_keys_enc: codec::encode_pairs(&t.trigram_keys),
+            emissions_enc: codec::encode_adjacency(&t.emissions),
+            bigrams_lm_enc: codec::encode_adjacency(&t.bigrams),
+            trigrams_enc: codec::encode_adjacency(&t.trigrams),
+            backoff_enc: codec::encode_weights(&t.backoff),
+            unigram_kn_enc: codec::encode_weights(&t.unigram_kn),
+            word_start_enc: codec::encode_weights(&t.word_start),
+            trigram_backoff_enc: codec::encode_weights(&t.trigram_backoff),
+        }
+    }
+}
+
+impl TryFrom<EncodedTranslit> for TranslitModel {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(e: EncodedTranslit) -> Result<Self, Self::Error> {
+        Ok(TranslitModel {
+            version: e.version,
+            aksharas: e.aksharas,
+            chunks: codec::decode_chunks(&e.chunks_enc)?,
+            emissions: codec::decode_adjacency(&e.emissions_enc)?,
+            bigrams: codec::decode_adjacency(&e.bigrams_lm_enc)?,
+            backoff: codec::decode_weights(&e.backoff_enc)?,
+            unigram_kn: codec::decode_weights(&e.unigram_kn_enc)?,
+            word_start: codec::decode_weights(&e.word_start_enc)?,
+            trigram_keys: codec::decode_pairs(&e.trigram_keys_enc)?,
+            trigrams: codec::decode_adjacency(&e.trigrams_enc)?,
+            trigram_backoff: codec::decode_weights(&e.trigram_backoff_enc)?,
+            trigram_index: Default::default(),
+            akshara_index: Default::default(),
+            chunk_index: Default::default(),
+            eow_id: None,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnifiedModelV9 {
+    v8: UnifiedModelV8,
+    eng_translit: Option<EncodedTranslit>,
+}
+
+impl From<&UnifiedModel> for UnifiedModelV9 {
+    fn from(m: &UnifiedModel) -> Self {
+        Self {
+            v8: UnifiedModelV8::from(m),
+            eng_translit: m.eng_translit.as_ref().map(EncodedTranslit::from),
+        }
+    }
+}
+
+impl TryFrom<UnifiedModelV9> for UnifiedModel {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(v: UnifiedModelV9) -> Result<Self, Self::Error> {
+        let mut m = UnifiedModel::try_from(v.v8)?;
+        m.eng_translit = match v.eng_translit {
+            Some(et) => Some(TranslitModel::try_from(et)?),
+            None => None,
+        };
         Ok(m)
     }
 }

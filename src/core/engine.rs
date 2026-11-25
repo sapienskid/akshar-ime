@@ -139,6 +139,8 @@ fn fuzzy_base() -> u64 {
 
 pub struct ImeEngine {
     pub decoder: ModelDecoder,
+    /// Optional compact English / Western-NE statistical transliteration sub-model (v9+).
+    pub eng_decoder: Option<ModelDecoder>,
     /// Corpus-vocabulary data for the discriminative reranker (native builds with
     /// word_freq_text.bin present; None on WASM-lite or missing file).
     pub reranker_data: Option<crate::core::reranker::RerankerData>,
@@ -197,6 +199,7 @@ pub fn collect_unified_candidates(
     decoder: &ModelDecoder,
     dict: Option<&dyn crate::core::decoder::Dictionary>,
     phonetic_index: &crate::core::phonetic_key::PhoneticKeyIndex,
+    eng_decoder: Option<&ModelDecoder>,
     beam_cap: usize,
 ) -> Vec<crate::core::decoder::DecodedCandidate> {
     use crate::core::decoder::{
@@ -263,14 +266,26 @@ pub fn collect_unified_candidates(
                 dev,
                 emit,
                 lm,
+                eng_emit: 0.0,
+                eng_lm: 0.0,
                 akshara_count,
                 source_flags: flag,
             });
         }
     };
 
+    let eng_ortho = if !crate::core::ablation::no_english_candidates() {
+        crate::core::english_loanword_upgrade::english_orthographic_score(roman)
+    } else {
+        0.0
+    };
+    let phon_exact = if crate::core::ablation::no_phonetic_key() {
+        &[][..]
+    } else {
+        phonetic_index.lookup(roman)
+    };
     if !crate::core::ablation::no_phonetic_key() {
-        for word in phonetic_index.lookup(roman).iter().take(8) {
+        for word in phon_exact.iter().take(8) {
             upsert(word.clone(), SRC_PHON_EXACT);
         }
         for word in phonetic_index.lookup_fuzzy(roman).take(6) {
@@ -293,6 +308,22 @@ pub fn collect_unified_candidates(
             {
                 upsert(cand.devanagari, SRC_ENGLISH);
             }
+            if let Some(eng_dec) = eng_decoder {
+                if phon_exact.is_empty() || eng_ortho >= 0.15 {
+                    for ec in eng_dec.decode_detailed(roman, 8) {
+                        upsert(ec.dev, SRC_ENGLISH);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(eng_dec) = eng_decoder.filter(|_| eng_ortho >= 0.15) {
+        let eng_tbl = eng_dec.query_chunk_table(roman);
+        for c in &mut cands {
+            let (e_emit, e_lm, _) = eng_dec.score_candidate_with_table(roman, &eng_tbl, &c.dev);
+            c.eng_emit = e_emit;
+            c.eng_lm = e_lm;
         }
     }
 
@@ -328,6 +359,7 @@ impl ImeEngine {
         });
         Self {
             decoder,
+            eng_decoder: None,
             reranker_data,
             dense_mean: Vec::new(),
             dense_std: Vec::new(),
@@ -366,6 +398,15 @@ impl ImeEngine {
         // Language-conditioned ranking travels with the model from v7 on.
         let langs = std::mem::take(&mut unified.langs);
         let dense_lang_weights = std::mem::take(&mut unified.dense_lang_weights);
+        let eng_decoder = unified.eng_translit.take().map(|et| {
+            ModelDecoder::with_config(
+                et,
+                DecoderConfig {
+                    beam_width: 8,
+                    ..DecoderConfig::default()
+                },
+            )
+        });
         let decoder = ModelDecoder::with_config(
             unified.translit,
             DecoderConfig {
@@ -415,15 +456,17 @@ impl ImeEngine {
         } else {
             crate::core::phonetic_key::PhoneticKeyIndex::default()
         };
+        let default_language = (langs.len() == 1).then_some(0);
         Self {
             decoder,
+            eng_decoder,
             reranker_data,
             dense_mean,
             dense_std,
             dense_weights,
             langs,
             dense_lang_weights,
-            language: None,
+            language: default_language,
             gamma_auto: unified.gamma_auto,
             gamma_lang: std::mem::take(&mut unified.gamma_lang),
             word_trie,
@@ -512,6 +555,7 @@ impl ImeEngine {
         });
         Self {
             decoder,
+            eng_decoder: None,
             reranker_data,
             dense_mean: Vec::new(),
             dense_std: Vec::new(),
@@ -776,6 +820,7 @@ impl ImeEngine {
                     &self.decoder,
                     dict,
                     &self.phonetic_index,
+                    self.eng_decoder.as_ref(),
                     (count * 4).max(50),
                 )
             } else {
@@ -1476,6 +1521,7 @@ mod tests {
         );
         ImeEngine {
             decoder,
+            eng_decoder: None,
             reranker_data: None,
             dense_mean: Vec::new(),
             dense_std: Vec::new(),
