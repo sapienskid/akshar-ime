@@ -10,7 +10,7 @@
 // the concatenated aksharas of each path form a Devanagari candidate string.
 
 use crate::core::translit_model::{TranslitModel, MAX_CHUNK};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 /// Drop emissions worse than this -log weight (they are alignment noise).
 const MAX_EMISSION_WEIGHT: f32 = 8.0;
@@ -570,7 +570,7 @@ impl ModelDecoder {
         let mut done = std::mem::take(&mut stacks[m]);
         done.sort_unstable_by(|a, b| a.phash.cmp(&b.phash).then(a.score.total_cmp(&b.score)));
         done.dedup_by_key(|h| h.phash);
-        let mut out: Vec<DecodedCandidate> = Vec::new();
+        let mut seen: FxHashMap<String, (f64, f64, f64, usize)> = FxHashMap::default();
         for h in done {
             let Some(last) = h.prev.filter(|_| dict.is_word(h.ws)) else {
                 continue;
@@ -581,16 +581,28 @@ impl ModelDecoder {
             });
             let (dev, akshara_count) = self.reconstruct(&arena, Some(arena.len() as u32 - 1));
             let eow = self.model.end_weight(h.prev2, h.prev);
-            out.push(DecodedCandidate {
+            let lm = h.lm + eow;
+            let score = h.emit + lm * self.config.lm_weight;
+            seen.entry(dev)
+                .and_modify(|best| {
+                    if score < best.0 {
+                        *best = (score, h.emit, lm, akshara_count);
+                    }
+                })
+                .or_insert((score, h.emit, lm, akshara_count));
+        }
+        let mut out: Vec<DecodedCandidate> = seen
+            .into_iter()
+            .map(|(dev, (_, emit, lm, akshara_count))| DecodedCandidate {
                 dev,
-                emit: h.emit,
-                lm: h.lm + eow,
+                emit,
+                lm,
                 eng_emit: 0.0,
                 eng_lm: 0.0,
                 akshara_count,
                 source_flags: SRC_DECODER,
-            });
-        }
+            })
+            .collect();
         out.sort_by(|a, b| {
             let at = a.emit + a.lm * self.config.lm_weight;
             let bt = b.emit + b.lm * self.config.lm_weight;
@@ -630,9 +642,23 @@ impl ModelDecoder {
         if let Some(t) = trie.filter(|_| trie_only || !crate::core::ablation::no_trie_union()) {
             let in_words =
                 self.decode_in_words_detailed_with_edges(&edges_by_pos, &h_future, m, k, t);
-            let mut seen: FxHashSet<String> = cands.iter().map(|c| c.dev.clone()).collect();
+            let mut idx_by_dev: FxHashMap<String, usize> = cands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.dev.clone(), i))
+                .collect();
             for c in in_words {
-                if seen.insert(c.dev.clone()) {
+                if let Some(&idx) = idx_by_dev.get(&c.dev) {
+                    let prev_tot = cands[idx].emit + cands[idx].lm * self.config.lm_weight;
+                    let new_tot = c.emit + c.lm * self.config.lm_weight;
+                    if new_tot < prev_tot {
+                        cands[idx].emit = c.emit;
+                        cands[idx].lm = c.lm;
+                        cands[idx].akshara_count = c.akshara_count;
+                    }
+                    cands[idx].source_flags |= c.source_flags;
+                } else {
+                    idx_by_dev.insert(c.dev.clone(), cands.len());
                     cands.push(c);
                 }
             }

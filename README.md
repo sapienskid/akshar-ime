@@ -23,7 +23,7 @@ marked historical.
 ## Key Features
 
 * **No Neural Network at Runtime:** Built on an Expectation-Maximization (EM) source-channel model over orthographic syllables, a modified Kneser-Ney syllable language model, and a linear discriminative reranker. Inference uses position-synchronous beam search and dot products — no GPU, no PyTorch/ONNX runtime.
-* **Compact & Fast:** **9.6 MB** unified desktop model (`data/akshar.model`) covering 700,000 Nepali words. Query latency is **0.84 ms** on a standard CPU.
+* **Compact & Fast:** **10.21 MB** unified desktop model (`data/akshar.model` v9) covering 700,000 Nepali words plus a 0.16 MB English/NE bigram sub-model. Mean query latency is **0.91–0.94 ms** on a standard CPU.
 * **Adaptive Learning:** The engine learns from user confirmations (`user_confirms`), caching personal vocabulary and frequent spellings.
 * **Linux Desktop & WebAssembly:** Native C IBus integration for Linux desktops (`devanagari-smart`) alongside a WebAssembly target for browser integration.
 
@@ -31,23 +31,19 @@ marked historical.
 
 ## Measured Accuracy
 
-Held-out Aksharantar Nepali test split (`nep_test.json`, 4,101 AK-Freq cases).
-**These figures are pooled over common words and named entities** — the cleaned
-splits no longer carry the `source` field, so the two strata cannot be
-separated (`data/README.md`).
+Held-out Aksharantar Nepali test split (`data/pairs/test.jsonl`, 4,101 cases; pooled over common words and named entities — see `data/README.md` and `docs/MANUAL.md` §2.3 for strata details):
 
 | Metric | Result | Description |
 | :--- | ---: | :--- |
-| **Top-1** | **60.35%** | First suggestion correct, cold, no memory between queries |
-| **Top-5** | **76.15%** | Correct candidate in the top 5 |
-| **In-List@8** | **78.32%** | Correct candidate in the top 8 |
-| **Reachable@50** | **84.00%** | Ceiling for the current generator — see below |
-| **Lenient Top-1 / In-List@8** | **61.59% / 79.08%** | Counting standard orthographic equivalence classes |
+| **Top-1 (Pooled / `AK-Freq`)** | **65.84% / 84.91%** | First suggestion correct, cold, no memory between queries (`AK-Freq` lenient: **87.00%**) |
+| **Top-3 (Pooled / `AK-Freq`)** | **79.93% / 93.98%** | Correct candidate in the top 3 |
+| **Top-5 (Pooled / `AK-Freq`)** | **83.91% / 95.21%** | Correct candidate in the top 5 |
+| **In-List@8 (Pooled / `AK-Freq`)** | **86.71% / 95.83%** | Correct candidate in the top 8 |
+| **Reachable@50 (Pooled / `AK-Freq`)** | **91.73% / 96.92%** | Ceiling for the current candidate generator — see below |
+| **Adaptive Session (`eval_session`)** | **80.67% cold / 98.20% overall** | Corpus-frequency-weighted 20,000-draw session (`99.62%` on 2nd encounter) |
+| **Stratified Suite (`eval_stratified`)** | **85.55% Valid-Top1** | 173 cases across 7 strata (**78.03%** strict, **98.84%** Popup@5, **99.42%** Reach@50) |
 
-`reachable@50 = 84.00%` is the hard ceiling on top-1 without changing candidate
-generation: **16.00%** of queries never surface the right word at all, while
-**23.65pp is pure ranking headroom**. `docs/MANUAL.md` §2.3 has the full
-comparison against the retired eight-language build and the methodology.
+`reachable@50 = 91.73%` is the current ceiling on top-1 without expanding candidate generation: **8.27%** of test queries never surface the target word in the top 50, while **25.89pp is pure ranking headroom**. `docs/MANUAL.md` §2.3 and `docs/experiments/` hold the full per-stratum breakdowns and historical baselines.
 
 ---
 
@@ -118,7 +114,7 @@ those two before starting.
 make data-prepare ASSUME_SOURCE=AK-Freq          # -> data/pairs/*.jsonl
 make lexicon LEXICON_ARGS="--max-words 700000"   # -> data/lexicon.bin (4.5 MB)
 make train                                      # -> data/akshar.model
-make model                                      # calibrate + prune (9.6 MB)
+make model                                      # calibrate + prune (10.21 MB)
 make eval SPLIT=test                             # score the benchmark
 ```
 

@@ -98,6 +98,26 @@ fn independent_vowel_str(c: char) -> &'static str {
 /// Inherent schwa is retained medially, on monosyllables, and on conjunct codas,
 /// but dropped on word-final bare consonants of multisyllabic words.
 pub fn project_devanagari(word: &str) -> String {
+    project_devanagari_opts(word, false, false, false, false)
+}
+
+fn colloquial_consonant_str(c: char) -> &'static str {
+    match c {
+        'छ' => "x",
+        'फ' => "f",
+        'भ' => "v",
+        'व' => "w",
+        _ => consonant_str(c),
+    }
+}
+
+fn project_devanagari_opts(
+    word: &str,
+    insert_y_glide: bool,
+    drop_chandrabindu: bool,
+    drop_medial_h: bool,
+    colloquial_consonants: bool,
+) -> String {
     let word: String = word.nfc().collect();
     let chars: Vec<char> = word.chars().collect();
     let n = chars.len();
@@ -138,22 +158,44 @@ pub fn project_devanagari(word: &str) -> String {
         }
 
         if is_independent_vowel(c) {
+            if insert_y_glide && i > 0 && matches!(c, 'ए' | 'इ' | 'ई') && chars[i - 1] != '\u{094D}'
+            {
+                out.push('y');
+            }
             out.push_str(independent_vowel_str(c));
             i += 1;
             continue;
         }
 
         if is_consonant(c) {
-            let base = consonant_str(c);
-            out.push_str(base);
-
-            // Step past optional nukta (U+093C) before checking halanta or matra.
             let next_idx = if chars.get(i + 1) == Some(&'\u{093C}') {
                 i + 2
             } else {
                 i + 1
             };
             let next = chars.get(next_idx).copied();
+
+            // Optional medial ह-elision when ह carries ि/ी/े (e.g. अहिले -> aile, बहिनी -> baini, बाहिर -> baira)
+            if drop_medial_h
+                && c == 'ह'
+                && i > 0
+                && chars[i - 1] != '\u{094D}'
+                && matches!(next, Some('ि' | 'ी' | 'े'))
+            {
+                if let Some(m) = next {
+                    out.push_str(matra_str(m));
+                    i = next_idx + 1;
+                    continue;
+                }
+            }
+
+            let base = if colloquial_consonants {
+                colloquial_consonant_str(c)
+            } else {
+                consonant_str(c)
+            };
+            out.push_str(base);
+
             match next {
                 Some('\u{094D}') => {
                     // Halanta / virama: suppresses inherent vowel
@@ -185,7 +227,11 @@ pub fn project_devanagari(word: &str) -> String {
 
         match c {
             '\u{0902}' => out.push('n'), // Anusvara
-            '\u{0901}' => out.push('n'), // Chandrabindu
+            '\u{0901}' => {
+                if !drop_chandrabindu {
+                    out.push('n'); // Chandrabindu
+                }
+            }
             '\u{0903}' => out.push('h'), // Visarga
             '\u{093D}' => {}             // Avagraha (silent)
             _ => {
@@ -198,6 +244,39 @@ pub fn project_devanagari(word: &str) -> String {
     }
 
     out
+}
+
+/// Retrieval-only index key projections (startup only; does not alter `feats[36]`).
+fn project_index_keys(word: &str, max_lvl: u8) -> Vec<String> {
+    let mut keys = crate::core::multi_key_generator::project_colloquial_keys(word);
+    let has_hiatus_vowel = word.contains('ए') || word.contains('इ') || word.contains('ई');
+    let has_chandrabindu = word.contains('\u{0901}');
+    if max_lvl >= 48 && has_hiatus_vowel {
+        let k = project_devanagari_opts(word, true, false, false, false);
+        if k.len() >= 4 {
+            keys.push(k);
+        }
+    }
+    if max_lvl >= 96 && has_chandrabindu {
+        let k = project_devanagari_opts(word, false, true, false, false);
+        if k.len() >= 4 {
+            keys.push(k);
+        }
+        if max_lvl >= 110 && (word.contains('फ') || word.contains('भ') || word.contains('व'))
+        {
+            let ck = project_devanagari_opts(word, false, true, false, true);
+            if ck.len() >= 4 {
+                keys.push(ck);
+            }
+        }
+    }
+    if max_lvl >= 115 && word.contains('ह') {
+        let k = project_devanagari_opts(word, false, has_chandrabindu, true, false);
+        if k.len() >= 4 {
+            keys.push(k);
+        }
+    }
+    keys
 }
 
 /// Collapse a Roman string into a canonical phonetic key (kappa).
@@ -312,9 +391,15 @@ pub fn devanagari_to_collapsed_key(word: &str) -> String {
 ///  2. Fuzzy: query-side 1-edit neighborhood (deletions and phonetic insertions)
 ///     evaluated at query time against `map`. Zero extra RAM at build time.
 #[derive(Clone, Default)]
+struct PhoneticBucket {
+    words: Vec<String>,
+    levels: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
 pub struct PhoneticKeyIndex {
-    /// Exact canonical key → top-16 Devanagari words (frequency-sorted).
-    map: rustc_hash::FxHashMap<String, Vec<String>>,
+    /// Exact canonical key → top-16 Devanagari words + levels (frequency-sorted).
+    map: rustc_hash::FxHashMap<String, PhoneticBucket>,
 }
 
 impl PhoneticKeyIndex {
@@ -330,6 +415,12 @@ impl PhoneticKeyIndex {
         #[inline]
         fn insert_bounded(bucket: &mut Vec<(String, u8)>, w: &str, lvl: u8) {
             const CAP: usize = 16;
+            if let Some(existing) = bucket.iter_mut().find(|(ew, _)| ew == w) {
+                if lvl > existing.1 {
+                    existing.1 = lvl;
+                }
+                return;
+            }
             if bucket.len() < CAP {
                 bucket.push((w.to_string(), lvl));
                 return;
@@ -345,42 +436,42 @@ impl PhoneticKeyIndex {
 
         let mut map: rustc_hash::FxHashMap<String, Vec<(String, u8)>> =
             rustc_hash::FxHashMap::default();
+        let mut seen_word_keys: Vec<String> = Vec::with_capacity(8);
         for (w, lv) in entries {
             let max_lvl = lv.iter().copied().max().unwrap_or(0);
             if max_lvl < min_level {
                 continue;
             }
-            let mut seen_word_keys = [String::new(), String::new(), String::new(), String::new()];
-            let mut seen_len = 0usize;
+            seen_word_keys.clear();
             let k = devanagari_to_collapsed_key(w);
             if !k.is_empty() {
-                seen_word_keys[seen_len] = k.clone();
-                seen_len += 1;
+                seen_word_keys.push(k.clone());
                 insert_bounded(map.entry(k).or_default(), w, max_lvl);
             }
             if !crate::core::ablation::no_multi_key() {
-                for mk in crate::core::multi_key_generator::project_colloquial_keys(w) {
+                for mk in project_index_keys(w, max_lvl) {
                     let mk_collapsed = collapse_key(&mk);
                     if !mk_collapsed.is_empty()
-                        && !seen_word_keys[..seen_len]
-                            .iter()
-                            .any(|s| s == &mk_collapsed)
+                        && !seen_word_keys.iter().any(|s| s == &mk_collapsed)
                     {
-                        if seen_len < seen_word_keys.len() {
-                            seen_word_keys[seen_len] = mk_collapsed.clone();
-                            seen_len += 1;
-                        }
+                        seen_word_keys.push(mk_collapsed.clone());
                         insert_bounded(map.entry(mk_collapsed).or_default(), w, max_lvl);
                     }
                 }
             }
         }
 
-        let mut exact: rustc_hash::FxHashMap<String, Vec<String>> =
+        let mut exact: rustc_hash::FxHashMap<String, PhoneticBucket> =
             rustc_hash::FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
-        for (k, mut words) in map {
-            words.sort_by_key(|b| std::cmp::Reverse(b.1));
-            exact.insert(k, words.into_iter().map(|(w, _)| w).collect());
+        for (k, mut entries) in map {
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut words = Vec::with_capacity(entries.len());
+            let mut levels = Vec::with_capacity(entries.len());
+            for (w, lvl) in entries {
+                words.push(w);
+                levels.push(lvl);
+            }
+            exact.insert(k, PhoneticBucket { words, levels });
         }
 
         Self { map: exact }
@@ -389,28 +480,38 @@ impl PhoneticKeyIndex {
     /// Lookup by collapsed canonical key — exact match only.
     pub fn lookup(&self, roman_query: &str) -> &[String] {
         let key = collapse_key(roman_query);
-        self.map.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
+        self.map
+            .get(&key)
+            .map(|b| b.words.as_slice())
+            .unwrap_or(&[])
     }
 
-    /// Lookup with query-side 1-edit fuzzy neighborhood.
+    /// Lookup with query-side 1-edit fuzzy neighborhood, sorted by lexicon frequency descending.
     ///
     /// Generates 1-char deletions (extra letter in query) and common phonetic
-    /// insertions ('h' aspiration, 'a' schwa, vowels) on the collapsed query key,
-    /// then checks them against `self.map`. Runs in < 2 µs with zero extra heap RAM.
+    /// insertions ('h' aspiration, 'a' schwa, vowels, 'n' nasalization) on the
+    /// collapsed query key, then checks them against `self.map`.
     pub fn lookup_fuzzy<'a>(&'a self, roman_query: &str) -> impl Iterator<Item = &'a String> {
         let key = collapse_key(roman_query);
         let kb = key.as_bytes();
         let exact = self.map.get(&key);
 
         let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        if let Some(exact_words) = exact {
-            for w in exact_words {
+        if let Some(bucket) = exact {
+            for w in &bucket.words {
                 seen.insert(w.as_str());
             }
         }
 
-        let mut results: Vec<&'a String> = Vec::new();
+        let mut results: Vec<(&'a String, u8)> = Vec::new();
         let mut scratch = Vec::<u8>::with_capacity(kb.len() + 1);
+        let mut collect_bucket = |bucket: &'a PhoneticBucket| {
+            for (w, &lvl) in bucket.words.iter().zip(&bucket.levels) {
+                if seen.insert(w.as_str()) {
+                    results.push((w, lvl));
+                }
+            }
+        };
 
         // 1. Single-char deletions of the query key (user typed an extra char)
         if kb.len() >= 3 {
@@ -419,12 +520,8 @@ impl PhoneticKeyIndex {
                 scratch.extend_from_slice(&kb[..drop_pos]);
                 scratch.extend_from_slice(&kb[drop_pos + 1..]);
                 if let Ok(del_key) = std::str::from_utf8(&scratch) {
-                    if let Some(words) = self.map.get(del_key) {
-                        for w in words {
-                            if seen.insert(w.as_str()) {
-                                results.push(w);
-                            }
-                        }
+                    if let Some(bucket) = self.map.get(del_key) {
+                        collect_bucket(bucket);
                     }
                 }
             }
@@ -441,19 +538,15 @@ impl PhoneticKeyIndex {
                     scratch.push(b);
                     scratch.extend_from_slice(&kb[ins_pos..]);
                     if let Ok(ins_key) = std::str::from_utf8(&scratch) {
-                        if let Some(words) = self.map.get(ins_key) {
-                            for w in words {
-                                if seen.insert(w.as_str()) {
-                                    results.push(w);
-                                }
-                            }
+                        if let Some(bucket) = self.map.get(ins_key) {
+                            collect_bucket(bucket);
                         }
                     }
                 }
             }
         }
 
-        results.into_iter()
+        results.into_iter().map(|(w, _)| w)
     }
 
     pub fn len(&self) -> usize {
@@ -751,5 +844,30 @@ mod tests {
         // Fuzzy match: 'nmaste' lacks 'a' -> insertion finds 'namaste' -> 'नमस्ते'
         let fuzzy_nmaste: Vec<String> = idx.lookup_fuzzy("nmaste").cloned().collect();
         assert!(fuzzy_nmaste.contains(&"नमस्ते".to_string()));
+    }
+
+    #[test]
+    fn test_index_handles_y_glide_chandrabindu_and_h_elision() {
+        let entries = [
+            ("भएको", [157, 0, 0, 0, 0, 0, 0, 0]),
+            ("आए", [107, 0, 0, 0, 0, 0, 0, 0]),
+            ("गरिएको", [120, 0, 0, 0, 0, 0, 0, 0]),
+            ("नयाँ", [134, 0, 0, 0, 0, 0, 0, 0]),
+            ("फर्कँदा", [115, 0, 0, 0, 0, 0, 0, 0]),
+            ("अहिले", [132, 0, 0, 0, 0, 0, 0, 0]),
+            ("महान", [130, 0, 0, 0, 0, 0, 0, 0]),
+            ("औँ", [90, 0, 0, 0, 0, 0, 0, 0]),
+        ];
+        let idx = PhoneticKeyIndex::build(entries.iter().map(|(w, lv)| (*w, lv.as_slice())), 12);
+
+        assert!(idx.lookup("bhayeko").contains(&"भएको".to_string()));
+        assert!(idx.lookup("aaye").contains(&"आए".to_string()));
+        assert!(idx.lookup("gariyeko").contains(&"गरिएको".to_string()));
+        assert!(idx.lookup("naya").contains(&"नयाँ".to_string()));
+        assert!(idx.lookup("farkada").contains(&"फर्कँदा".to_string()));
+        assert!(idx.lookup("aile").contains(&"अहिले".to_string()));
+        // Short 2-char words must not gain chandrabindu-dropped keys, and bare ह (महान) stays gated
+        assert!(!idx.lookup("au").contains(&"औँ".to_string()));
+        assert!(!idx.lookup("maan").contains(&"महान".to_string()));
     }
 }
