@@ -632,8 +632,13 @@ fn transduce_base(word: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if rem.starts_with("er") || rem.starts_with("ir") || rem.starts_with("ur") {
-            tokens.push("र");
+        if rem.starts_with("er") || rem.starts_with("ur") {
+            tokens.push(if i == 0 { "अर" } else { "र" });
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ir") {
+            tokens.push(if i == 0 { "इर" } else { "र" });
             i += 2;
             continue;
         }
@@ -1008,5 +1013,18 @@ mod tests {
         assert!(english_to_devanagari("action")
             .iter()
             .any(|c| c.contains("शन") || c.contains("सन")));
+    }
+
+    #[test]
+    fn test_initial_r_colored_vowels() {
+        let ernst = english_to_devanagari("ernst");
+        assert!(
+            ernst.iter().any(|c| c.starts_with("अर")),
+            "Expected initial 'er' -> 'अर...', got {:?}",
+            ernst
+        );
+        assert!(english_to_devanagari("irving")
+            .iter()
+            .any(|c| c.starts_with("इर")));
     }
 }

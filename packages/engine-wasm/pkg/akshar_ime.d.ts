@@ -72,6 +72,10 @@ export class WasmEngine {
    */
   getSuggestions(prefix: string, count?: number | null): any[];
   /**
+   * Set the preceding Devanagari word for morphosyntactic & bigram context.
+   */
+  setContextWord(devanagari: string): void;
+  /**
    * Register a custom save callback for learned state persistence.
    * When set, this callback is invoked with the base64-encoded learned state
    * whenever the user confirms a word, instead of saving to browser localStorage.
@@ -126,6 +130,7 @@ export interface InitOutput {
   readonly wasmengine_languages: (a: number) => [number, number];
   readonly wasmengine_learnedCount: (a: number) => number;
   readonly wasmengine_resetLearning: (a: number) => [number, number];
+  readonly wasmengine_setContextWord: (a: number, b: number, c: number) => void;
   readonly wasmengine_setLanguage: (a: number, b: number, c: number) => number;
   readonly wasmengine_setSaveHandler: (a: number, b: any) => void;
   readonly wasmengine_transliterate: (a: number, b: number, c: number) => [number, number];
@@ -140,8 +145,8 @@ export interface InitOutput {
   readonly __externref_table_dealloc: (a: number) => void;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;
   readonly __externref_drop_slice: (a: number, b: number) => void;
-  readonly closure94_externref_shim: (a: number, b: number, c: any) => void;
-  readonly closure118_externref_shim: (a: number, b: number, c: any, d: any) => void;
+  readonly closure95_externref_shim: (a: number, b: number, c: any) => void;
+  readonly closure119_externref_shim: (a: number, b: number, c: any, d: any) => void;
   readonly __wbindgen_start: () => void;
 }
 

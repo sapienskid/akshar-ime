@@ -955,10 +955,19 @@ pub fn rerank_with_norm(
     // calibrated value for this query, else the compiled default.  A NaN
     // (e.g. AKSHAR_GAMMA=NaN) fails every comparison and would poison the
     // blend, so only finite values count.
-    let gamma = crate::core::ablation::gamma()
+    let base_gamma = crate::core::ablation::gamma()
         .or(gamma)
         .filter(|g| g.is_finite())
         .unwrap_or(GAMMA);
+    let gamma = if crate::core::ablation::gamma().is_none()
+        && base_gamma > 0.0
+        && ctx.eng_ortho >= 0.20
+        && ctx.max_log_freq < 2.5
+    {
+        base_gamma.max(0.85)
+    } else {
+        base_gamma
+    };
     if gamma >= 1.0 {
         let mut blended: Vec<(String, f64)> = order
             .iter()

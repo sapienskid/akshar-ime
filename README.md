@@ -23,7 +23,7 @@ marked historical.
 ## Key Features
 
 * **No Neural Network at Runtime:** Built on an Expectation-Maximization (EM) source-channel model over orthographic syllables, a modified Kneser-Ney syllable language model, and a linear discriminative reranker. Inference uses position-synchronous beam search and dot products — no GPU, no PyTorch/ONNX runtime.
-* **Compact & Fast:** **10.21 MB** unified desktop model (`data/akshar.model` v9) covering 700,000 Nepali words plus a 0.16 MB English/NE bigram sub-model. Mean query latency is **0.91–0.94 ms** on a standard CPU.
+* **Compact & Fast:** **10.21 MB** unified desktop model (`data/akshar.model` v9) covering 700,000 Nepali words plus a 0.16 MB English/NE bigram sub-model. Mean query latency is **0.87–0.93 ms** on a standard CPU.
 * **Adaptive Learning:** The engine learns from user confirmations (`user_confirms`), caching personal vocabulary and frequent spellings.
 * **Linux Desktop & WebAssembly:** Native C IBus integration for Linux desktops (`devanagari-smart`) alongside a WebAssembly target for browser integration.
 
@@ -35,15 +35,15 @@ Held-out Aksharantar Nepali test split (`data/pairs/test.jsonl`, 4,101 cases; po
 
 | Metric | Result | Description |
 | :--- | ---: | :--- |
-| **Top-1 (Pooled / `AK-Freq`)** | **65.84% / 84.91%** | First suggestion correct, cold, no memory between queries (`AK-Freq` lenient: **87.00%**) |
-| **Top-3 (Pooled / `AK-Freq`)** | **79.93% / 93.98%** | Correct candidate in the top 3 |
-| **Top-5 (Pooled / `AK-Freq`)** | **83.91% / 95.21%** | Correct candidate in the top 5 |
-| **In-List@8 (Pooled / `AK-Freq`)** | **86.71% / 95.83%** | Correct candidate in the top 8 |
-| **Reachable@50 (Pooled / `AK-Freq`)** | **91.73% / 96.92%** | Ceiling for the current candidate generator — see below |
-| **Adaptive Session (`eval_session`)** | **80.67% cold / 98.20% overall** | Corpus-frequency-weighted 20,000-draw session (`99.62%` on 2nd encounter) |
+| **Top-1 (Pooled / `AK-Freq`)** | **66.01% / 84.91%** | First suggestion correct, cold, no memory between queries (`AK-Freq` lenient: **87.05%**) |
+| **Top-3 (Pooled / `AK-Freq`)** | **80.10% / 94.02%** | Correct candidate in the top 3 |
+| **Top-5 (Pooled / `AK-Freq`)** | **84.15% / 95.26%** | Correct candidate in the top 5 |
+| **In-List@8 (Pooled / `AK-Freq`)** | **87.05% / 95.83%** | Correct candidate in the top 8 |
+| **Reachable@50 (Pooled / `AK-Freq`)** | **91.78% / 96.92%** | Ceiling for the current candidate generator — see below |
+| **Adaptive Session (`eval_session`)** | **80.72% cold / 98.20% overall** | Corpus-frequency-weighted 20,000-draw session (`99.62%` on 2nd encounter) |
 | **Stratified Suite (`eval_stratified`)** | **85.55% Valid-Top1** | 173 cases across 7 strata (**78.03%** strict, **98.84%** Popup@5, **99.42%** Reach@50) |
 
-`reachable@50 = 91.73%` is the current ceiling on top-1 without expanding candidate generation: **8.27%** of test queries never surface the target word in the top 50, while **25.89pp is pure ranking headroom**. `docs/MANUAL.md` §2.3 and `docs/experiments/` hold the full per-stratum breakdowns and historical baselines.
+`reachable@50 = 91.78%` is the current ceiling on top-1 without expanding candidate generation: **8.22%** of test queries never surface the target word in the top 50, while **25.77pp is pure ranking headroom**. `docs/MANUAL.md` §2.3 and `docs/experiments/` hold the full per-stratum breakdowns and historical baselines.
 
 ---
 

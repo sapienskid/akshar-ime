@@ -300,11 +300,11 @@ export function init_panic_hook() {
 }
 
 function __wbg_adapter_24(arg0, arg1, arg2) {
-    wasm.closure94_externref_shim(arg0, arg1, arg2);
+    wasm.closure95_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_86(arg0, arg1, arg2, arg3) {
-    wasm.closure118_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_87(arg0, arg1, arg2, arg3) {
+    wasm.closure119_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -464,6 +464,15 @@ export class WasmEngine {
         var v2 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v2;
+    }
+    /**
+     * Set the preceding Devanagari word for morphosyntactic & bigram context.
+     * @param {string} devanagari
+     */
+    setContextWord(devanagari) {
+        const ptr0 = passStringToWasm0(devanagari, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.wasmengine_setContextWord(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * Register a custom save callback for learned state persistence.
@@ -643,7 +652,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_86(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_87(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -738,8 +747,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper548 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_24);
+    imports.wbg.__wbindgen_closure_wrapper561 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 96, __wbg_adapter_24);
         return ret;
     };
     imports.wbg.__wbindgen_debug_string = function(arg0, arg1) {

@@ -22,6 +22,7 @@ void akshar_ime_engine_init(void);
 void akshar_ime_engine_destroy(void);
 char *akshar_ime_get_suggestions(const char *prefix);
 void akshar_ime_confirm_word(const char *roman, const char *devanagari);
+void akshar_ime_set_context_word(const char *devanagari);
 void akshar_ime_free_string(char *s);
 
 // The single input source registered with IBus (devanagari-smart.xml).  The
@@ -150,7 +151,10 @@ static void commit_preedit(IBusDevanagariEngine *self)
 
     commit_string((IBusEngine *)self, word ? word : roman);
     if (word)
+    {
         akshar_ime_confirm_word(roman, word);
+        akshar_ime_set_context_word(word);
+    }
     g_free(word);
     g_free(roman);
     clear_preedit(self);
@@ -315,6 +319,7 @@ static void ibus_devanagari_engine_disable(IBusEngine *engine)
 static void ibus_devanagari_engine_reset(IBusEngine *engine)
 {
     clear_preedit((IBusDevanagariEngine *)engine);
+    akshar_ime_set_context_word("");
     IBUS_ENGINE_CLASS(ibus_devanagari_engine_parent_class)->reset(engine);
 }
 

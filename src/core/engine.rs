@@ -943,6 +943,22 @@ impl ImeEngine {
                 }
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             }
+            if let Some(ref prev) = self.prev_word {
+                let s_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
+                let mut changed = false;
+                for (dev, s) in &mut ranked {
+                    if s_top - *s <= 0.65 {
+                        let bonus = crate::core::context::nepali_context_delta(prev, dev);
+                        if bonus > 0.0 {
+                            *s += bonus;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+            }
 
             let s_max = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
             for (dev, s) in ranked {
@@ -1312,11 +1328,16 @@ impl ImeEngine {
     /// corpus-bigram blend and clears the suggestion cache, whose entries are
     /// prev-dependent. Empty string clears the context (sentence start).
     pub fn set_context_word(&mut self, devanagari: &str) {
-        let next = if devanagari.is_empty() {
-            None
+        let trimmed = devanagari.trim();
+        let sentence_end = trimmed.is_empty() || trimmed.ends_with(['।', '?', '!', '.']);
+        let next = (!sentence_end).then(|| trimmed.to_string());
+        if let Some(ref w) = next {
+            if let Some(id) = self.trie.find_word_id_by_devanagari(w) {
+                self.context_model.set_prev_word_id(id);
+            }
         } else {
-            Some(devanagari.to_string())
-        };
+            self.context_model.clear_history();
+        }
         if self.prev_word != next {
             self.prev_word = next;
             self.suggestion_cache.borrow_mut().clear();
@@ -1352,6 +1373,7 @@ impl ImeEngine {
         self.context_model = ContextModel::new(CONTEXT_WINDOW_SIZE);
         self.symspell = SymSpell::new(MAX_EDIT_DISTANCE);
         self.transliteration_model = TransliterationModel::new();
+        self.prev_word = None;
         self.suggestion_cache.borrow_mut().clear();
     }
 
@@ -1807,5 +1829,38 @@ mod tests {
         // Consonant + y (kya, satya) must not trigger intervocalic glide drop
         assert_eq!(colloquial_alt_roman("kya"), None);
         assert_eq!(colloquial_alt_roman("satya"), None);
+    }
+
+    #[test]
+    fn set_context_word_updates_and_resets_sentence_boundary() {
+        let mut engine = engine_with(tiny_decoder().model);
+        engine.set_context_word("हामी");
+        assert_eq!(engine.prev_word.as_deref(), Some("हामी"));
+        engine.set_context_word("नेपाल।");
+        assert_eq!(engine.prev_word, None);
+        engine.set_context_word("म");
+        assert_eq!(engine.prev_word.as_deref(), Some("म"));
+        engine.reset_learned_state();
+        assert_eq!(engine.prev_word, None);
+    }
+
+    #[test]
+    fn context_agreement_prefers_matching_copula_when_model_present() {
+        let model_path = std::path::Path::new("data/akshar.model");
+        if !model_path.exists() {
+            return;
+        }
+        let mut engine = ImeEngine::from_unified_file(model_path).expect("load model");
+        engine.set_context_word("म");
+        let first_sg = engine.get_suggestions("hun", 5);
+        assert_eq!(first_sg[0].0, "हुँ");
+
+        engine.set_context_word("हामी");
+        let plural = engine.get_suggestions("hun", 5);
+        assert_eq!(plural[0].0, "हुन्");
+
+        engine.set_context_word("तिनीहरू");
+        let past_plural = engine.get_suggestions("thiye", 5);
+        assert_eq!(past_plural[0].0, "थिए");
     }
 }

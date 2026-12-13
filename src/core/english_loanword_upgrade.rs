@@ -200,6 +200,16 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
             score += w;
         }
     }
+    if bytes.len() >= 4
+        && bytes[0] == b'm'
+        && bytes[1] == b'c'
+        && !matches!(bytes[2], b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+    {
+        score += 0.35;
+    }
+    if bytes.len() >= 5 && (s.ends_with("son") || s.ends_with("ley")) {
+        score += 0.20;
+    }
     if bytes.len() >= 4 && bytes[bytes.len() - 1] == b'e' {
         let coda = bytes[bytes.len() - 2];
         let v = bytes[bytes.len() - 3];
@@ -487,6 +497,28 @@ pub fn transduce_english_stem_fallback(stem: &str) -> Option<String> {
             out.push(if after_consonant { 'ि' } else { 'इ' });
             after_consonant = false;
             i += 2;
+        } else if i + 1 < bytes.len()
+            && bytes[i] == bytes[i + 1]
+            && matches!(
+                bytes[i],
+                b'b' | b'c'
+                    | b'd'
+                    | b'f'
+                    | b'g'
+                    | b'l'
+                    | b'm'
+                    | b'n'
+                    | b'p'
+                    | b'r'
+                    | b's'
+                    | b't'
+                    | b'z'
+            )
+            && !(bytes[i] == b'c'
+                && i + 2 < bytes.len()
+                && matches!(bytes[i + 2], b'e' | b'i' | b'y'))
+        {
+            i += 1;
         } else {
             let b = bytes[i];
             match b {
@@ -926,5 +958,11 @@ mod tests {
 
         let web = transduce_english_stem_fallback("website");
         assert_eq!(web.unwrap(), "वेबसाइट");
+
+        // Doubled consonants collapse cleanly in fallback too (wellington, danville)
+        let well = transduce_english_stem_fallback("wellington").unwrap();
+        assert!(!well.contains("लल"), "got doubled consonant in {well}");
+        assert!(english_orthographic_score("mcdonald") >= 0.30);
+        assert!(english_orthographic_score("dodson") >= 0.20);
     }
 }

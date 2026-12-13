@@ -126,7 +126,14 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = confirm)]
     pub fn confirm(&mut self, roman: &str, devanagari: &str) {
         self.inner.user_confirms(roman, devanagari);
+        self.inner.set_context_word(devanagari);
         let _ = self.save_to_storage();
+    }
+
+    /// Set the preceding Devanagari word for morphosyntactic & bigram context.
+    #[wasm_bindgen(js_name = setContextWord)]
+    pub fn set_context_word(&mut self, devanagari: &str) {
+        self.inner.set_context_word(devanagari);
     }
 
     /// Rank suggestions for Nepali: "nep", or the ISO 639-1 alias "ne"; null,

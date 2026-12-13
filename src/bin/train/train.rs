@@ -936,11 +936,26 @@ fn main() -> Result<()> {
                         lr * DENSE_LR_SCALE / (self.lang_g2[l][k].sqrt() + 1e-4) * gl;
                 }
             }
-            // Enforce domain constraints on frequency monotonicity and generator neutrality:
-            // `log1p_freq` must never invert negative, and `is_decoder` must not drown
-            // valid PhoneticKey / English G2P candidates.
-            self.dense[6] = self.dense[6].max(0.25);
-            self.dense[44] = self.dense[44].clamp(-0.25, 0.25);
+            // Enforce domain constraints on BOTH shared weights and effective per-language
+            // totals (`dense + lang[l]`): `log1p_freq` / `kappa_log_freq` stay non-negative,
+            // `is_decoder` stays bounded, and English sub-model features keep their
+            // monotonic signs (`eng_emit <= 0`, `eng_lm <= 0`, `eng_advantage >= 0`).
+            self.dense[6] = self.dense[6].max(0.30);
+            self.dense[33] = self.dense[33].max(0.0);
+            self.dense[44] = self.dense[44].clamp(-0.25, 1.00);
+            self.dense[45] = self.dense[45].min(-0.05);
+            self.dense[46] = self.dense[46].min(-0.02);
+            self.dense[47] = self.dense[47].max(0.05);
+            self.dense[48] = self.dense[48].max(0.15);
+            for l_vec in &mut self.lang {
+                l_vec[6] = l_vec[6].max(0.30 - self.dense[6]);
+                l_vec[33] = l_vec[33].max(-self.dense[33]);
+                l_vec[44] = l_vec[44].clamp(-0.25 - self.dense[44], 1.00 - self.dense[44]);
+                l_vec[45] = l_vec[45].min(-0.05 - self.dense[45]);
+                l_vec[46] = l_vec[46].min(-0.02 - self.dense[46]);
+                l_vec[47] = l_vec[47].max(0.05 - self.dense[47]);
+                l_vec[48] = l_vec[48].max(0.15 - self.dense[48]);
+            }
             -sw * probs[s.target_idx].max(1e-12).ln()
         }
         /// Mean loss and top-1 (%) over held-out items (balanced across unweighted + attested).
@@ -972,6 +987,8 @@ fn main() -> Result<()> {
     init_dense[34] = 0.8; // kappa_exact
     init_dense[37] = 0.8; // matra_fidelity
     init_dense[44] = 0.1; // is_decoder
+    init_dense[45] = -0.25; // eng_emit_per_roman
+    init_dense[46] = -0.15; // eng_lm_per_akshara
     init_dense[47] = 0.15; // eng_emit_advantage
     init_dense[48] = 0.25; // eng_advantage_x_ortho
     let mut weights = Weights {

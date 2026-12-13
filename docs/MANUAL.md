@@ -229,23 +229,23 @@ make train && make model
 make eval SPLIT=test          # or: make eval-session
 ```
 
-### Current Nepali-only edition (2026-12-07, E1–E7)
+### Current Nepali-only edition (2026-12-13, E1–E9)
 
-Measured with `eval_langs --ceiling 50 --threads 1` on the promoted v9 unified container (`data/akshar.model`, 10.21 MB, 700k lexicon + 0.16 MB English/NE bigram EM sub-model, `prune_lm --trigram-threshold 1e-4` before `calibrate_blend`, default `language = Some(0)` residual head) plus E7 runtime fixes (`decoder.rs` min-cost `decode_union` merge + deduplication, `PhoneticKeyIndex` `y`-glide/chandrabindu/`ह`-elision retrieval, canonical `c.lm > 25` rescoring, and `colloquial_alt_roman`), superseding E1–E6 (`65.86%` / `86.54%` / `91.54%` pooled; `84.63%` `AK-Freq`; `84.97%` `eval_stratified`), E4 (`65.84%` / `85.93%` / `91.00%` pooled; `37.94%` `AK-NEF`), and the earlier 2026-10-11 (`60.35%` / `62.16%` / `80.20%` / `84.00%`) baseline:
+Measured with `eval_langs --ceiling 50 --threads 1` on the promoted v9 unified container (`data/akshar.model`, 10.21 MB, 700k lexicon + 0.16 MB English/NE bigram EM sub-model, `prune_lm --trigram-threshold 1e-4` before `calibrate_blend`, default `language = Some(0)` residual head) plus E7–E9 runtime improvements (`decoder.rs` min-cost `decode_union` merge + deduplication, `PhoneticKeyIndex` `y`-glide/chandrabindu/`ह`-elision retrieval, canonical `c.lm > 25` rescoring, `colloquial_alt_roman`, `context.rs` morphosyntactic agreement + FFI/IBus/WASM context wiring, initial-`er`/`ir`/`ur` & fallback G2P fixes, and OOV-English adaptive gamma `eng_ortho >= 0.20 && max_log_freq < 2.5 -> max(0.85)`), superseding E7 (`65.84%` / `86.71%` / `91.73%` pooled; `38.56%` `AK-NEF`), E1–E6 (`65.86%` / `86.54%` / `91.54%` pooled; `84.63%` `AK-Freq`; `84.97%` `eval_stratified`), E4 (`65.84%` / `85.93%` / `91.00%` pooled; `37.94%` `AK-NEF`), and the earlier 2026-10-11 (`60.35%` / `62.16%` / `80.20%` / `84.00%`) baseline:
 
 | Benchmark / Stratum | $n$ | Top-1 | Top-3 | In-List@8 | Reach@50 | MRR | Latency (1 thread) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`test.jsonl` Pooled** | **4,101** | **65.84%** | **79.93%** | **86.71%** | **91.73%** | **0.736** | **0.943 ms** mean (p95 `1.677`, p99 `2.321`) |
-| ↳ `AK-Freq` (native; lenient `87.00%`) | 2,108 | **84.91%** | **93.98%** | **95.83%** | **96.92%** | **0.895** | (Top-5 `95.21%`; IndicXlit ref: `80.2` / `+LM 86.6`) |
-| ↳ `AK-NEF` (named entity frequent) | 817 | 38.56% | **58.38%** | **71.60%** | 84.33% | 0.500 | (E6c was `38.92%` / `71.11%`) |
-| ↳ `AK-NEI` (named entity infrequent) | 1,176 | 50.60% | 69.73% | 80.87% | **87.59%** | 0.614 | (E6c was `50.94%` / `81.04%`) |
-| **`valid.jsonl` Pooled** | **2,804** | 69.90% | 88.80% | 95.40% | **97.79%** | 0.799 | **1.061 ms** mean (p95 `1.814`, p99 `2.410`) |
+| **`test.jsonl` Pooled** | **4,101** | **66.01%** | **80.10%** | **87.05%** | **91.78%** | **0.738** | **0.868 ms** mean (p95 `1.516`, p99 `2.127`) |
+| ↳ `AK-Freq` (native; lenient `87.05%`) | 2,108 | **84.91%** | **94.02%** | **95.83%** | **96.92%** | **0.895** | (Top-5 `95.26%`; IndicXlit ref: `80.2` / `+LM 86.6`) |
+| ↳ `AK-NEF` (named entity frequent) | 817 | **39.53%** | **59.00%** | **72.71%** | **84.70%** | **0.510** | (E7 was `38.56%` / `71.60%`) |
+| ↳ `AK-NEI` (named entity infrequent) | 1,176 | 50.51% | **69.81%** | **81.29%** | 87.50% | **0.615** | (E7 was `50.60%` / `80.87%`) |
+| **`valid.jsonl` Pooled** | **2,804** | **70.19%** | **88.84%** | **95.54%** | **97.82%** | **0.801** | **1.024 ms** mean (p95 `1.757`, p99 `2.211`) |
 | ↳ `AK-Freq` / `AK-Uni` | 525 / 279 | 86.86% / 81.36% | — | **98.10% / 94.98%** | — | — | Pooled native (`804`): `84.95%` top-1 |
-| ↳ `IndicCorp` (running text) | 1,989 | 64.10% | 86.53% | 94.92% | **97.79%** | 0.760 | (E6c was `64.50%`) |
-| `eval_session` | 20,000 | **80.67%** cold | — | — | — | — | **98.20%** session overall (`99.62%` 2nd) |
+| ↳ `IndicCorp` (running text) | 1,989 | **64.50%** | **86.63%** | **95.12%** | **97.84%** | **0.763** | (E7 was `64.10%` / `94.92%`) |
+| `eval_session` | 20,000 | **80.72%** cold | — | — | — | — | **98.20%** session overall (`99.62%` 2nd) |
 | `eval_stratified` (7 strata) | 173 | **85.55%** valid (**78.03%** strict) | — | **98.84%** | **99.42%** | **0.920** | **98.84%** Popup@5; `1.03x` keystroke ratio |
 
-Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback), `2026-11-25-e5-e6-english-ne-submodel.md` (default single-language unification, English/NE G2P rules, and `UnifiedModel` v9 `eng_translit` sub-model), and `2026-12-07-glides-chandrabindu-canonical-merge.md` (E7 canonical `decode_union` merge, `y`-glide/chandrabindu/`ह`-elision retrieval, and `colloquial_alt_roman`).
+Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback), `2026-11-25-e5-e6-english-ne-submodel.md` (default single-language unification, English/NE G2P rules, and `UnifiedModel` v9 `eng_translit` sub-model), `2026-12-07-glides-chandrabindu-canonical-merge.md` (E7 canonical `decode_union` merge, `y`-glide/chandrabindu/`ह`-elision retrieval, and `colloquial_alt_roman`), and `2026-12-13-context-english-g2p-oov-blend.md` (E8–E9 reranker audit, morphosyntactic context wiring, English G2P/ortho fixes, and OOV-English adaptive blend).
 
 ### Historical snapshot (2026-10-11, superseded by E1–E4 above)
 

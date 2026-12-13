@@ -151,6 +151,33 @@ pub unsafe extern "C" fn akshar_ime_confirm_word(roman: *const c_char, devanagar
     }));
 }
 
+/// Sets the preceding Devanagari word for morphosyntactic and bigram context
+/// ranking (empty string or sentence-ending punctuation clears the context).
+///
+/// # Safety
+///
+/// `devanagari` must be a valid NUL-terminated UTF-8 C string, or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn akshar_ime_set_context_word(devanagari: *const c_char) {
+    let word = if devanagari.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(devanagari) }
+            .to_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let cell = engine_cell();
+        let Ok(mut guard) = cell.lock() else {
+            return;
+        };
+        if let Some(engine) = guard.as_mut() {
+            engine.set_context_word(&word);
+        }
+    }));
+}
+
 /// Chooses the language suggestions are ranked for: `"nep"` or its ISO 639-1
 /// alias `"ne"`, or NULL / `""` / `"auto"` for language-blind ranking.  The
 /// engine ships Nepali-only priors, so any other code returns 0 and falls back

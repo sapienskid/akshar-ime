@@ -12,12 +12,14 @@ fn main() {
     let mut word: Option<String> = None;
     let mut model_path = "data/akshar.model".to_string();
     let mut inspect_mode = false;
+    let mut eng_mode = false;
     let mut extract_lexicon: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => model_path = args.next().unwrap_or_else(|| model_path.clone()),
             "--inspect" => inspect_mode = true,
+            "--eng" => eng_mode = true,
             "--extract-lexicon" => extract_lexicon = args.next(),
             "-h" | "--help" => {
                 println!(
@@ -115,12 +117,18 @@ fn main() {
                 "\n--- Dense Reranker Weights ({} weights) ---",
                 unified.dense_weights.len()
             );
+            println!(
+                "    gamma_auto={:?}, gamma_lang={:?}, langs={:?}",
+                unified.gamma_auto, unified.gamma_lang, unified.langs
+            );
+            let lang0 = unified.dense_lang_weights.first();
             for (k, w) in unified.dense_weights.iter().enumerate() {
+                let lw = lang0.and_then(|v| v.get(k).copied()).unwrap_or(0.0);
                 let mean = unified.dense_mean.get(k).copied().unwrap_or(0.0);
                 let std = unified.dense_std.get(k).copied().unwrap_or(1.0);
                 println!(
-                    "    feat[{:02}]: w={:>10.6}  (mean={:.3}, std={:.3})",
-                    k, w, mean, std
+                    "    feat[{:02}]: w={:>10.6}  lang0={:>10.6}  eff={:>10.6}  (mean={:.3}, std={:.3})",
+                    k, w, lw, w + lw, mean, std
                 );
             }
 
@@ -221,15 +229,51 @@ fn main() {
 
     let word = word.unwrap_or_else(|| "holi".to_string());
 
-    let model = if let Ok(u) = akshar_ime::core::unified::UnifiedModel::load(Path::new(&model_path))
-    {
-        u.translit
-    } else {
-        TranslitModel::load(Path::new(&model_path)).expect("load model")
-    };
+    let (model, eng_model) =
+        if let Ok(u) = akshar_ime::core::unified::UnifiedModel::load(Path::new(&model_path)) {
+            (u.translit, u.eng_translit)
+        } else {
+            (
+                TranslitModel::load(Path::new(&model_path)).expect("load model"),
+                None,
+            )
+        };
     let dec = ModelDecoder::new(model);
 
     let roman = word.to_ascii_lowercase();
+    if eng_mode {
+        let ortho = akshar_ime::core::english_loanword_upgrade::english_orthographic_score(&roman);
+        println!("eng_ortho(`{roman}`) = {ortho:.3}");
+        let g2p =
+            akshar_ime::core::english_loanword_upgrade::generate_english_and_codemixed_candidates(
+                &roman,
+            );
+        let g2p_s: Vec<String> = g2p
+            .iter()
+            .map(|c| format!("{}({:.2})", c.devanagari, c.confidence))
+            .collect();
+        println!("G2P: {}", g2p_s.join(", "));
+        if let Some(em) = eng_model {
+            let edec = ModelDecoder::new(em);
+            let etop: Vec<String> = edec
+                .decode(&roman, 8)
+                .into_iter()
+                .map(|(d, w)| format!("{d}({w:.2})"))
+                .collect();
+            println!("eng_translit: {}", etop.join(", "));
+            let tbl = dec.query_chunk_table(&roman);
+            let etbl = edec.query_chunk_table(&roman);
+            for c in g2p.iter().take(3) {
+                let (ne_e, ne_l, _) = dec.score_candidate_with_table(&roman, &tbl, &c.devanagari);
+                let (en_e, en_l, _) = edec.score_candidate_with_table(&roman, &etbl, &c.devanagari);
+                println!(
+                    "  G2P `{}` -> nep(e={ne_e:.2}, l={ne_l:.2}) eng(e={en_e:.2}, l={en_l:.2})",
+                    c.devanagari
+                );
+            }
+        }
+        return;
+    }
     let bytes = roman.as_bytes();
 
     // Dump reverse-index candidates per position.
