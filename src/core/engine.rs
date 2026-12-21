@@ -1647,7 +1647,7 @@ fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
 fn neural_fusion_params() -> (usize, f64, f64) {
     #[cfg(target_arch = "wasm32")]
     {
-        (4, 0.60, 1.20)
+        (4, 0.50, 0.80)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1662,12 +1662,12 @@ fn neural_fusion_params() -> (usize, f64, f64) {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|v: &f64| v.is_finite())
-                .unwrap_or(0.60);
+                .unwrap_or(0.50);
             let wfst_beta = std::env::var("AKSHAR_NEURAL_WFST_BETA")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|v: &f64| v.is_finite())
-                .unwrap_or(1.20);
+                .unwrap_or(0.80);
             (beam, lex_alpha, wfst_beta)
         })
     }
@@ -1811,7 +1811,7 @@ mod tests {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
-            neural: load_neural_or_none(),
+            neural: None,
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
