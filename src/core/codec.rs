@@ -51,7 +51,7 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
         *pos += 1;
         // 10 groups of 7 bits is the most a u64 can occupy; beyond that the
         // stream is corrupt and shifting would panic in debug builds.
-        if shift >= 64 {
+        if shift >= 64 || (shift == 63 && (b & 0x7F) > 1) {
             return Err(CodecError::Malformed("varint too long"));
         }
         v |= ((b & 0x7F) as u64) << shift;
@@ -212,20 +212,41 @@ pub fn encode_adjacency(rows: &[Vec<(u32, f32)>]) -> Vec<u8> {
 }
 
 /// Inverse of [`encode_adjacency`].
+fn read_varint_u32(buf: &[u8], pos: &mut usize) -> Result<u32, CodecError> {
+    let v = read_varint(buf, pos)?;
+    u32::try_from(v).map_err(|_| CodecError::Malformed("varint exceeds u32"))
+}
+
+#[inline]
+fn bounded_capacity(
+    count: u64,
+    buf: &[u8],
+    pos: usize,
+    min_bytes_per_elem: usize,
+) -> Result<usize, CodecError> {
+    let rem = buf.len().saturating_sub(pos);
+    let cap_max = rem.checked_div(min_bytes_per_elem).unwrap_or(rem);
+    let n = usize::try_from(count).map_err(|_| CodecError::Malformed("length overflow"))?;
+    if n > cap_max {
+        return Err(CodecError::Truncated);
+    }
+    Ok(n)
+}
+
 pub fn decode_adjacency(buf: &[u8]) -> Result<Vec<Vec<(u32, f32)>>, CodecError> {
     let mut pos = 0usize;
     let codebook = read_codebook(buf, &mut pos)?;
     if codebook.is_empty() {
         return Err(CodecError::Malformed("empty codebook"));
     }
-    let n_rows = read_varint(buf, &mut pos)? as usize;
+    let n_rows = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 1)?;
     let mut rows = Vec::with_capacity(n_rows);
     for _ in 0..n_rows {
-        let len = read_varint(buf, &mut pos)? as usize;
+        let len = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 2)?;
         let mut row = Vec::with_capacity(len);
         let mut prev = 0u32;
         for _ in 0..len {
-            let delta = read_varint(buf, &mut pos)? as u32;
+            let delta = read_varint_u32(buf, &mut pos)?;
             let id = prev
                 .checked_add(delta)
                 .ok_or(CodecError::Malformed("id overflow"))?;
@@ -265,7 +286,7 @@ pub fn decode_weights(buf: &[u8]) -> Result<Vec<f32>, CodecError> {
     if codebook.is_empty() {
         return Err(CodecError::Malformed("empty codebook"));
     }
-    let n = read_varint(buf, &mut pos)? as usize;
+    let n = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 1)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let idx = *buf.get(pos).ok_or(CodecError::Truncated)? as usize;
@@ -370,11 +391,11 @@ pub fn decode_pairs(buf: &[u8]) -> Result<Vec<(u32, u32)>, CodecError> {
 
     match tag {
         TAG_PAIRS_PLAIN => {
-            let n = read_varint(buf, &mut pos)? as usize;
+            let n = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 2)?;
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
-                let a = read_varint(buf, &mut pos)? as u32;
-                let b = read_varint(buf, &mut pos)? as u32;
+                let a = read_varint_u32(buf, &mut pos)?;
+                let b = read_varint_u32(buf, &mut pos)?;
                 out.push((a, b));
             }
             Ok(out)
@@ -384,7 +405,8 @@ pub fn decode_pairs(buf: &[u8]) -> Result<Vec<(u32, u32)>, CodecError> {
             let sorted = read_pairs_delta(buf, &mut pos)?;
             let mut out = vec![(0u32, 0u32); sorted.len()];
             for &pair in &sorted {
-                let i = read_varint(buf, &mut pos)? as usize;
+                let i = usize::try_from(read_varint(buf, &mut pos)?)
+                    .map_err(|_| CodecError::Malformed("permutation index overflow"))?;
                 *out.get_mut(i)
                     .ok_or(CodecError::Malformed("permutation index out of range"))? = pair;
             }
@@ -395,15 +417,15 @@ pub fn decode_pairs(buf: &[u8]) -> Result<Vec<(u32, u32)>, CodecError> {
 }
 
 fn read_pairs_delta(buf: &[u8], pos: &mut usize) -> Result<Vec<(u32, u32)>, CodecError> {
-    let n = read_varint(buf, pos)? as usize;
+    let n = bounded_capacity(read_varint(buf, pos)?, buf, *pos, 2)?;
     let mut out = Vec::with_capacity(n);
     let (mut pa, mut pb) = (0u32, 0u32);
     for _ in 0..n {
-        let da = read_varint(buf, pos)? as u32;
+        let da = read_varint_u32(buf, pos)?;
         let a = pa
             .checked_add(da)
             .ok_or(CodecError::Malformed("pair id overflow"))?;
-        let raw_b = read_varint(buf, pos)? as u32;
+        let raw_b = read_varint_u32(buf, pos)?;
         let b = if a == pa {
             pb.checked_add(raw_b)
                 .ok_or(CodecError::Malformed("pair id overflow"))?
@@ -509,24 +531,28 @@ pub fn decode_vocab(
     aksharas: &[String],
 ) -> Result<std::collections::HashMap<String, u32>, CodecError> {
     let mut pos = 0usize;
-    let n_coded = read_varint(buf, &mut pos)? as usize;
+    let n_coded = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 3)?;
     let mut out = std::collections::HashMap::with_capacity(n_coded);
 
     let mut prev: Vec<u32> = Vec::new();
     for _ in 0..n_coded {
-        let shared = read_varint(buf, &mut pos)? as usize;
-        let rest = read_varint(buf, &mut pos)? as usize;
+        let shared = usize::try_from(read_varint(buf, &mut pos)?)
+            .map_err(|_| CodecError::Malformed("shared prefix overflow"))?;
+        let rest = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 1)?;
         if shared > prev.len() {
             return Err(CodecError::Malformed(
                 "front-coding prefix exceeds previous word",
             ));
         }
-        let mut ids = Vec::with_capacity(shared + rest);
+        let total = shared
+            .checked_add(rest)
+            .ok_or(CodecError::Malformed("front-coding length overflow"))?;
+        let mut ids = Vec::with_capacity(total);
         ids.extend_from_slice(&prev[..shared]);
         for _ in 0..rest {
-            ids.push(read_varint(buf, &mut pos)? as u32);
+            ids.push(read_varint_u32(buf, &mut pos)?);
         }
-        let freq = read_varint(buf, &mut pos)? as u32;
+        let freq = read_varint_u32(buf, &mut pos)?;
 
         let mut word = String::new();
         for &id in &ids {
@@ -540,16 +566,19 @@ pub fn decode_vocab(
         prev = ids;
     }
 
-    let n_literal = read_varint(buf, &mut pos)? as usize;
+    let n_literal = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 2)?;
     for _ in 0..n_literal {
-        let len = read_varint(buf, &mut pos)? as usize;
-        let end = pos + len;
+        let len = usize::try_from(read_varint(buf, &mut pos)?)
+            .map_err(|_| CodecError::Malformed("literal length overflow"))?;
+        let end = pos
+            .checked_add(len)
+            .ok_or(CodecError::Malformed("literal offset overflow"))?;
         let bytes = buf.get(pos..end).ok_or(CodecError::Truncated)?;
         pos = end;
         let word = std::str::from_utf8(bytes)
             .map_err(|_| CodecError::Malformed("literal word is not UTF-8"))?
             .to_string();
-        let freq = read_varint(buf, &mut pos)? as u32;
+        let freq = read_varint_u32(buf, &mut pos)?;
         out.insert(word, freq);
     }
     Ok(out)
@@ -596,21 +625,26 @@ pub fn decode_chunks(buf: &[u8]) -> Result<Vec<String>, CodecError> {
     use crate::core::translit_model::unpack_chunk;
 
     let mut pos = 0usize;
-    let n = read_varint(buf, &mut pos)? as usize;
+    let n = bounded_capacity(read_varint(buf, &mut pos)?, buf, pos, 2)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let tag = *buf.get(pos).ok_or(CodecError::Truncated)?;
         pos += 1;
         match tag {
             0 => {
-                let end = pos + 4;
+                let end = pos
+                    .checked_add(4)
+                    .ok_or(CodecError::Malformed("chunk offset overflow"))?;
                 let b = buf.get(pos..end).ok_or(CodecError::Truncated)?;
                 pos = end;
                 out.push(unpack_chunk(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             }
             1 => {
-                let len = read_varint(buf, &mut pos)? as usize;
-                let end = pos + len;
+                let len = usize::try_from(read_varint(buf, &mut pos)?)
+                    .map_err(|_| CodecError::Malformed("chunk length overflow"))?;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or(CodecError::Malformed("chunk offset overflow"))?;
                 let b = buf.get(pos..end).ok_or(CodecError::Truncated)?;
                 pos = end;
                 out.push(

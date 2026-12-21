@@ -329,10 +329,7 @@ impl ModelDecoder {
         });
 
         // Keep the `width` cheapest distinct akshara sequences of a stack.  A
-        // linear-time selection first cuts the stack (thousands of entries)
-        // to a few times the width, so only that remainder is sorted for
-        // recombination; alternative segmentations of one string rarely fill
-        // more than that margin.
+        // linear-time selection cuts huge stacks before sorting for recombination.
         let prune = |stack: &mut Vec<Hyp>| {
             let margin = width * 4;
             if stack.len() > margin {
@@ -393,17 +390,23 @@ impl ModelDecoder {
             }
         }
 
-        // Complete paths: keep the best alignment of every distinct string
-        // (the same bounded pruning, with room for k results), then charge
-        // the end-of-word transition.
+        // Complete paths: charge the end-of-word transition before keeping
+        // the best alignment of every distinct string.
         let mut done = std::mem::take(&mut stacks[m]);
+        for h in &mut done {
+            if h.prev.is_some() {
+                let eow = self.model.end_weight(h.prev2, h.prev);
+                h.lm += eow;
+                h.score += eow * self.config.lm_weight;
+            }
+        }
+        done.sort_unstable_by(|a, b| a.phash.cmp(&b.phash).then(a.score.total_cmp(&b.score)));
+        done.dedup_by_key(|h| h.phash);
         let keep = width.max(k) * 4;
         if done.len() > keep {
             done.select_nth_unstable_by(keep, |a, b| a.score.total_cmp(&b.score));
             done.truncate(keep);
         }
-        done.sort_unstable_by(|a, b| a.phash.cmp(&b.phash).then(a.score.total_cmp(&b.score)));
-        done.dedup_by_key(|h| h.phash);
         let mut seen: FxHashMap<String, (f64, f64, f64, usize)> = FxHashMap::default();
         for h in done {
             let Some(last) = h.prev else { continue };
@@ -412,15 +415,13 @@ impl ModelDecoder {
                 akshara: last,
             });
             let (dev, count) = self.reconstruct(&arena, Some(arena.len() as u32 - 1));
-            let eow = self.model.end_weight(h.prev2, h.prev);
-            let (score, lm) = (h.score + eow * self.config.lm_weight, h.lm + eow);
             seen.entry(dev)
                 .and_modify(|best| {
-                    if score < best.0 {
-                        *best = (score, h.emit, lm, count);
+                    if h.score < best.0 {
+                        *best = (h.score, h.emit, h.lm, count);
                     }
                 })
-                .or_insert((score, h.emit, lm, count));
+                .or_insert((h.score, h.emit, h.lm, count));
         }
 
         let mut results: Vec<DecodedCandidate> = seen

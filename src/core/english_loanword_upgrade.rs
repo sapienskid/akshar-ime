@@ -101,7 +101,8 @@ pub const NEPALI_PRODUCTIVE_SUFFIXES: &[(&str, &str)] = &[
 ];
 
 pub fn should_bypass_transliteration(token: &str) -> bool {
-    let t = token.trim();
+    let t = token.trim().to_ascii_lowercase();
+    let t = t.as_str();
     if t.is_empty() {
         return true;
     }
@@ -115,6 +116,11 @@ pub fn should_bypass_transliteration(token: &str) -> bool {
         || t.contains('_')
         || t.ends_with(".com")
         || t.ends_with(".org")
+        || t.ends_with(".net")
+        || t.ends_with(".edu")
+        || t.ends_with(".gov")
+        || t.ends_with(".ai")
+        || t.ends_with(".co")
         || t.ends_with(".np")
         || t.ends_with(".io")
         || t.ends_with(".dev")
@@ -136,7 +142,6 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
         ("ough", 0.70),
         ("ck", 0.50),
         ("qu", 0.65),
-        ("ph", 0.40),
         ("wr", 0.60),
         ("kn", 0.60),
         ("dg", 0.50),
@@ -164,11 +169,17 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
         }
     }
 
+    // Count strong English-only letters at most once each to avoid spiking on
+    // colloquial Nepali ("fatafat", "xaina", "vayo").
+    let mut seen_fzqx = false;
+    let mut seen_v = false;
     for b in s.bytes() {
-        if matches!(b, b'f' | b'z' | b'q' | b'x') {
-            score += 0.30;
-        } else if b == b'v' {
+        if matches!(b, b'f' | b'z' | b'q' | b'x') && !seen_fzqx {
             score += 0.25;
+            seen_fzqx = true;
+        } else if b == b'v' && !seen_v {
+            score += 0.20;
+            seen_v = true;
         }
     }
 
@@ -213,7 +224,13 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
     if bytes.len() >= 4 && bytes[bytes.len() - 1] == b'e' {
         let coda = bytes[bytes.len() - 2];
         let v = bytes[bytes.len() - 3];
-        if !matches!(coda, b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h')
+        // Avoid scoring Nepali past/infinitive endings (-ne, -re, -le, -ke) as English magic-E.
+        let nep_verb_tail = matches!(
+            (v, coda),
+            (_, b'n') | (b'a', b'r') | (b'e', b'l') | (b'o', b'k')
+        );
+        if !nep_verb_tail
+            && !matches!(coda, b'a' | b'e' | b'i' | b'o' | b'u' | b'y' | b'h')
             && matches!(v, b'a' | b'e' | b'i' | b'o' | b'u')
         {
             score += 0.20;
@@ -224,7 +241,6 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
         ("chh", 0.60f32),
         ("bh", 0.45),
         ("dh", 0.35),
-        ("gh", 0.35),
         ("jh", 0.45),
         ("kh", 0.30),
         ("haru", 0.70),
@@ -232,6 +248,10 @@ pub fn english_orthographic_score(roman: &str) -> f32 {
         if s.contains(nep_pat) {
             score -= penalty;
         }
+    }
+    // Penalize Nepali "gh" unless it's English "ght", "-gham", or initial "gh-" ("ghost").
+    if s.contains("gh") && !s.contains("ght") && !s.contains("gham") && !s.starts_with("gh") {
+        score -= 0.35;
     }
 
     score.clamp(-1.0, 1.0)
@@ -462,7 +482,14 @@ pub fn transduce_english_stem_fallback(stem: &str) -> Option<String> {
             after_consonant = true;
             i += 2;
         } else if rem.starts_with("ng") {
-            out.push('ङ');
+            let next_front = i + 2 < bytes.len() && matches!(bytes[i + 2], b'e' | b'i' | b'y');
+            if next_front {
+                out.push_str("न्ज");
+            } else if i + 2 < bytes.len() {
+                out.push_str("ङ्");
+            } else {
+                out.push('ङ');
+            }
             after_consonant = true;
             i += 2;
         } else if rem.starts_with("mp") {
@@ -478,15 +505,24 @@ pub fn transduce_english_stem_fallback(stem: &str) -> Option<String> {
             after_consonant = true;
             i += 2;
         } else if rem.starts_with("ee") || rem.starts_with("ea") {
-            out.push(if after_consonant { 'ि' } else { 'इ' });
+            out.push(if after_consonant { 'ी' } else { 'ई' });
             after_consonant = false;
             i += 2;
         } else if rem.starts_with("oo") {
             out.push(if after_consonant { 'ु' } else { 'उ' });
             after_consonant = false;
             i += 2;
-        } else if rem.starts_with("ou") || rem.starts_with("ow") {
+        } else if rem.starts_with("ou") {
             out.push_str(if after_consonant { "ाउ" } else { "आउ" });
+            after_consonant = false;
+            i += 2;
+        } else if rem.starts_with("ow") {
+            let diphth = i + 2 < bytes.len() && matches!(bytes[i + 2], b'n' | b'l');
+            if diphth {
+                out.push_str(if after_consonant { "ाउ" } else { "आउ" });
+            } else {
+                out.push(if after_consonant { 'ो' } else { 'ओ' });
+            }
             after_consonant = false;
             i += 2;
         } else if rem.starts_with("ai") || rem.starts_with("ay") {
@@ -534,15 +570,27 @@ pub fn transduce_english_stem_fallback(stem: &str) -> Option<String> {
                         after_consonant = false;
                     }
                 }
-                b'i' | b'y' => {
+                b'i' => {
                     out.push(if after_consonant { 'ि' } else { 'इ' });
                     after_consonant = false;
                 }
+                b'y' => {
+                    if i == 0 || !after_consonant && i + 1 < bytes.len() {
+                        out.push('य');
+                        after_consonant = true;
+                    } else {
+                        out.push(if after_consonant { 'ि' } else { 'इ' });
+                        after_consonant = false;
+                    }
+                }
                 b'o' => {
-                    let next_is_stop_or_sib = (i + 1 < bytes.len()
-                        && matches!(bytes[i + 1], b'x' | b't' | b'p' | b'k' | b'c' | b'g' | b's'))
-                        || (i + 1 == bytes.len()
-                            && (suffix_dev.starts_with('स') || suffix_dev.starts_with("स्")));
+                    let is_tion_sion = i + 1 == bytes.len()
+                        && (suffix_dev.starts_with('श')
+                            || suffix_dev.starts_with("स")
+                            || suffix_dev.starts_with("स्"));
+                    let next_is_stop_or_sib = !is_tion_sion
+                        && i + 1 < bytes.len()
+                        && matches!(bytes[i + 1], b'x' | b't' | b'p' | b'k' | b'c' | b'g' | b's');
                     if after_consonant && next_is_stop_or_sib {
                         // Short 'o' before coda stops/sibilants retains inherent vowel
                     } else {

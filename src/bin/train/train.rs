@@ -98,7 +98,7 @@ struct Record {
 }
 
 fn is_english_ne_pair(roman: &str, dev: &str, source: &str) -> bool {
-    if source == "Wikidata" {
+    if matches!(source, "Wikidata" | "AK-NEF" | "AK-NEI") {
         return true;
     }
     let has_nep_suffix = [
@@ -109,27 +109,25 @@ fn is_english_ne_pair(roman: &str, dev: &str, source: &str) -> bool {
     if has_nep_suffix {
         return false;
     }
+    let has_nep_digraph = ["bh", "dh", "chh", "jh", "kh", "haru"]
+        .iter()
+        .any(|p| roman.contains(p));
+    if has_nep_digraph {
+        return false;
+    }
     let has_eng_dev = dev
         .chars()
-        .any(|c| matches!(c, 'ट' | 'ठ' | 'ड' | 'ढ' | 'ऑ' | 'ॅ'))
+        .any(|c| matches!(c, 'ट' | 'ठ' | 'ड' | 'ढ' | 'ऑ' | 'ॅ' | 'फ'))
         || (roman.contains('v') && dev.contains('भ'));
     if !has_eng_dev {
         return false;
     }
-    let has_strong_eng = roman
-        .bytes()
-        .any(|b| matches!(b, b'f' | b'z' | b'q' | b'x'))
+    let ortho = akshar_ime::core::english_loanword_upgrade::english_orthographic_score(roman);
+    ortho >= 0.20
+        || roman
+            .bytes()
+            .any(|b| matches!(b, b'f' | b'z' | b'q' | b'x'))
         || (roman.contains('v') && dev.contains('भ'))
-        || [
-            "tion", "sion", "ment", "ck", "qu", "ph", "oo", "ee", "ea", "oa", "ll", "pp", "dd",
-            "ss",
-        ]
-        .iter()
-        .any(|p| roman.contains(p));
-    let has_nep_digraph = ["bh", "dh", "gh", "chh", "jh", "kh", "haru"]
-        .iter()
-        .any(|p| roman.contains(p));
-    has_strong_eng && !has_nep_digraph
 }
 
 fn default_weight() -> u32 {
@@ -209,7 +207,7 @@ fn attestation_weight(freq: &HashMap<String, u32>, nat: &str) -> u32 {
 const RERANK_DECODE_DEPTH: usize = 50;
 /// Same beam as the engine (engine.rs DECODER_BEAM), so the reranker trains
 /// on the candidate lists users will actually be shown.
-const RERANK_DECODE_BEAM: usize = 32;
+const RERANK_DECODE_BEAM: usize = 24; // match runtime `engine.rs` default AKSHAR_BEAM
 
 fn main() -> Result<()> {
     let mut pairs_path: Option<PathBuf> = None;
@@ -495,6 +493,11 @@ fn main() -> Result<()> {
     } else {
         0..count
     };
+    if rerank_holdout && !holdout {
+        eprintln!(
+            "[train] WARNING: rerank_holdout requested but disabled because ({num_rerank} + {dev_reserved}) * 4 > {count}; EM/LM will train in-sample."
+        );
+    }
     println!(
         "EM/LM train on {} pairs; reranker {} + dev {} pairs {}.",
         em_range.len(),
@@ -753,19 +756,13 @@ fn main() -> Result<()> {
         ModelDecoder::with_config(
             m.clone(),
             DecoderConfig {
-                beam_width: 16,
+                beam_width: 8, // match runtime `engine.rs::from_unified`
                 ..DecoderConfig::default()
             },
         )
     });
     let phonetic_index = match &lexicon {
-        Some(lex) => {
-            let entries = lex.entries();
-            PhoneticKeyIndex::build(
-                entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())),
-                12,
-            )
-        }
+        Some(lex) => PhoneticKeyIndex::build_from_lexicon(lex, 12),
         None => PhoneticKeyIndex::new(),
     };
     let decode_item = |roman: &str, gold: &str, lang: Option<u8>| -> Option<RerankItem> {
@@ -922,18 +919,24 @@ fn main() -> Result<()> {
                 }
             }
             let lang = s.lang.map(usize::from);
+            // When training single-language (Nepali-only), avoid double-updating
+            // collinear `dense` and `lang[0]` copies with the exact same gradient.
+            let update_lang = self.lang.len() > 1;
             for (k, &g_raw) in dense_grad.iter().enumerate() {
                 let g = g_raw + L2_DENSE * self.dense[k];
-                if g.abs() <= 1e-7 {
-                    continue;
+                if g.abs() > 1e-7 {
+                    self.dense_g2[k] += g * g;
+                    self.dense[k] -= lr * DENSE_LR_SCALE / (self.dense_g2[k].sqrt() + 1e-4) * g;
                 }
-                self.dense_g2[k] += g * g;
-                self.dense[k] -= lr * DENSE_LR_SCALE / (self.dense_g2[k].sqrt() + 1e-4) * g;
-                if let Some(l) = lang {
-                    let gl = g_raw + L2_DENSE * self.lang[l][k];
-                    self.lang_g2[l][k] += gl * gl;
-                    self.lang[l][k] -=
-                        lr * DENSE_LR_SCALE / (self.lang_g2[l][k].sqrt() + 1e-4) * gl;
+                if update_lang {
+                    if let Some(l) = lang {
+                        let gl = g_raw + L2_DENSE * self.lang[l][k];
+                        if gl.abs() > 1e-7 {
+                            self.lang_g2[l][k] += gl * gl;
+                            self.lang[l][k] -=
+                                lr * DENSE_LR_SCALE / (self.lang_g2[l][k].sqrt() + 1e-4) * gl;
+                        }
+                    }
                 }
             }
             // Enforce domain constraints on BOTH shared weights and effective per-language
@@ -947,14 +950,16 @@ fn main() -> Result<()> {
             self.dense[46] = self.dense[46].min(-0.02);
             self.dense[47] = self.dense[47].max(0.05);
             self.dense[48] = self.dense[48].max(0.15);
-            for l_vec in &mut self.lang {
-                l_vec[6] = l_vec[6].max(0.30 - self.dense[6]);
-                l_vec[33] = l_vec[33].max(-self.dense[33]);
-                l_vec[44] = l_vec[44].clamp(-0.25 - self.dense[44], 1.00 - self.dense[44]);
-                l_vec[45] = l_vec[45].min(-0.05 - self.dense[45]);
-                l_vec[46] = l_vec[46].min(-0.02 - self.dense[46]);
-                l_vec[47] = l_vec[47].max(0.05 - self.dense[47]);
-                l_vec[48] = l_vec[48].max(0.15 - self.dense[48]);
+            if update_lang {
+                for l_vec in &mut self.lang {
+                    l_vec[6] = l_vec[6].max(0.30 - self.dense[6]);
+                    l_vec[33] = l_vec[33].max(-self.dense[33]);
+                    l_vec[44] = l_vec[44].clamp(-0.25 - self.dense[44], 1.00 - self.dense[44]);
+                    l_vec[45] = l_vec[45].min(-0.05 - self.dense[45]);
+                    l_vec[46] = l_vec[46].min(-0.02 - self.dense[46]);
+                    l_vec[47] = l_vec[47].max(0.05 - self.dense[47]);
+                    l_vec[48] = l_vec[48].max(0.15 - self.dense[48]);
+                }
             }
             -sw * probs[s.target_idx].max(1e-12).ln()
         }
@@ -1281,13 +1286,13 @@ fn main() -> Result<()> {
         }
     }
     if let Some(ref lex) = lexicon {
-        for (word, _) in lex.entries() {
-            for a in akshar_ime::core::akshara::segment(&word) {
+        lex.for_each_at_least(1, |word, _| {
+            for a in akshar_ime::core::akshara::segment(word) {
                 if let Some(id) = translit_model.akshara_id(&a) {
                     seen_aks.insert(id);
                 }
             }
-        }
+        });
     }
     let before_em = translit_model
         .emissions

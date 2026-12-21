@@ -5,15 +5,73 @@ use std::ffi::c_char;
 use std::ffi::{CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // Exp 3: the old `static mut *mut ImeEngine` was a data race on concurrent
 // read (get_suggestions) + write (confirm_word). A process-wide locked
 // singleton is still single-instance for IBus but sound.
 static IME_ENGINE: OnceLock<Mutex<Option<ImeEngine>>> = OnceLock::new();
+static DICT_DIRTY: AtomicBool = AtomicBool::new(false);
+static LAST_SAVE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
 fn engine_cell() -> &'static Mutex<Option<ImeEngine>> {
     IME_ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn last_save_cell() -> &'static Mutex<Option<Instant>> {
+    LAST_SAVE.get_or_init(|| Mutex::new(None))
+}
+
+fn maybe_flush_dictionary(force: bool) {
+    if !DICT_DIRTY.load(Ordering::Acquire) {
+        return;
+    }
+    if !force {
+        let should_write = match last_save_cell().lock() {
+            Ok(g) => g.is_none_or(|t| t.elapsed() >= SAVE_DEBOUNCE),
+            Err(_) => false,
+        };
+        if !should_write {
+            return;
+        }
+    }
+    let snapshot = {
+        let Ok(guard) = engine_cell().lock() else {
+            return;
+        };
+        let Some(engine) = guard.as_ref() else {
+            return;
+        };
+        let Some(path) = engine.dictionary_path() else {
+            DICT_DIRTY.store(false, Ordering::Release);
+            return;
+        };
+        (
+            crate::persistence::SerializableState::from_engine(engine),
+            PathBuf::from(path),
+        )
+    };
+    DICT_DIRTY.store(false, Ordering::Release);
+    if let Ok(mut g) = last_save_cell().lock() {
+        *g = Some(Instant::now());
+    }
+    let (state, path) = snapshot;
+    if force {
+        if let Err(e) = crate::persistence::save_state_to_disk(&state, &path) {
+            eprintln!("[akshar] save_dictionary failed on flush: {e}");
+            DICT_DIRTY.store(true, Ordering::Release);
+        }
+    } else {
+        std::thread::spawn(move || {
+            if let Err(e) = crate::persistence::save_state_to_disk(&state, &path) {
+                eprintln!("[akshar] async save_dictionary failed: {e}");
+                DICT_DIRTY.store(true, Ordering::Release);
+            }
+        });
+    }
 }
 
 // Exp 3 / P0-6: `dirs::config_dir()` can be absent and the path can be
@@ -65,17 +123,25 @@ pub extern "C" fn akshar_ime_engine_init() {
 #[no_mangle]
 pub extern "C" fn akshar_ime_engine_destroy() {
     let _ = catch_unwind(|| {
+        maybe_flush_dictionary(true);
         let cell = engine_cell();
         let Ok(mut guard) = cell.lock() else {
             return;
         };
         if let Some(engine) = guard.take() {
-            // Best-effort persist; log instead of silently discarding.
-            if let Err(e) = engine.save_dictionary() {
-                eprintln!("[akshar] save_dictionary failed on destroy: {e}");
+            if DICT_DIRTY.swap(false, Ordering::AcqRel) {
+                if let Err(e) = engine.save_dictionary() {
+                    eprintln!("[akshar] save_dictionary failed on destroy: {e}");
+                }
             }
         }
     });
+}
+
+/// Flushes any pending learned-dictionary changes to disk immediately.
+#[no_mangle]
+pub extern "C" fn akshar_ime_flush_dictionary() {
+    let _ = catch_unwind(|| maybe_flush_dictionary(true));
 }
 
 /// Returns JSON-encoded Devanagari suggestions for the given roman prefix.
@@ -141,14 +207,11 @@ pub unsafe extern "C" fn akshar_ime_confirm_word(roman: *const c_char, devanagar
         };
         if let Some(engine) = guard.as_mut() {
             engine.user_confirms(&roman_owned, &dev_owned);
-            // Exp 3/P0-4: previously learning lived only in RAM until
-            // destroy, so a kill/crash lost the whole session. Persist
-            // best-effort on every confirm (commit-frequency, not keystroke).
-            if let Err(e) = engine.save_dictionary() {
-                eprintln!("[akshar] save_dictionary failed on confirm: {e}");
-            }
+            DICT_DIRTY.store(true, Ordering::Release);
         }
     }));
+    // Debounced async flush outside the engine mutex so typing never stalls on disk I/O.
+    let _ = catch_unwind(|| maybe_flush_dictionary(false));
 }
 
 /// Sets the preceding Devanagari word for morphosyntactic and bigram context

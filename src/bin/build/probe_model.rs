@@ -14,6 +14,7 @@ fn main() {
     let mut inspect_mode = false;
     let mut eng_mode = false;
     let mut extract_lexicon: Option<String> = None;
+    let mut dump_freq_tsv: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -21,14 +22,39 @@ fn main() {
             "--inspect" => inspect_mode = true,
             "--eng" => eng_mode = true,
             "--extract-lexicon" => extract_lexicon = args.next(),
+            "--dump-freq-tsv" => dump_freq_tsv = args.next(),
             "-h" | "--help" => {
                 println!(
-                    "usage: probe_model [word] [--model path] [--inspect] [--extract-lexicon path]"
+                    "usage: probe_model [word] [--model path] [--inspect] [--extract-lexicon path] [--dump-freq-tsv path]"
                 );
                 return;
             }
             other => word = Some(other.to_string()),
         }
+    }
+
+    if let Some(out_path) = dump_freq_tsv {
+        use std::io::Write;
+        let unified = akshar_ime::core::unified::UnifiedModel::load(Path::new(&model_path))
+            .expect("load unified model");
+        let lex_data = unified
+            .lexicon
+            .expect("model does not contain an embedded lexicon");
+        let lex = akshar_ime::core::lexicon::Lexicon::from_data(lex_data).expect("open lexicon");
+        let nep_idx = lex.lang_index("nep");
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create(&out_path).expect("create freq tsv"));
+        let mut n = 0usize;
+        lex.for_each_at_least(1, |word, levels| {
+            let lvl = akshar_ime::core::lexicon::pick(levels, nep_idx);
+            if lvl > 0 {
+                let _ = writeln!(out, "{word}\t{lvl}");
+                n += 1;
+            }
+        });
+        out.flush().expect("flush freq tsv");
+        println!("Dumped {n} Nepali lexicon entries to {out_path}");
+        return;
     }
 
     if let Some(out_path) = extract_lexicon {

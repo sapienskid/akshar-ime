@@ -83,8 +83,8 @@ fn main() {
 
     let bigram_weight = |a: u32, b: u32| -> f64 {
         if let Some(list) = bigrams_snapshot.get(a as usize) {
-            if let Some((_, w)) = list.iter().find(|(id, _)| *id == b) {
-                return *w as f64;
+            if let Ok(idx) = list.binary_search_by_key(&b, |(id, _)| *id) {
+                return list[idx].1 as f64;
             }
         }
         backoff_snapshot.get(a as usize).copied().unwrap_or(0.0) as f64
@@ -93,13 +93,29 @@ fn main() {
 
     if tri_threshold > 0.0 {
         for (i, &(_, b)) in t.trigram_keys.iter().enumerate() {
-            let backoff = t.trigram_backoff.get(i).copied().unwrap_or(0.0) as f64;
+            let orig_bo = t.trigram_backoff.get(i).copied().unwrap_or(0.0) as f64;
+            let mut dropped_prob = 0.0f64;
+            let mut dropped_bo_mass = 0.0f64;
             t.trigrams[i].retain(|&(c, w)| {
                 let w = w as f64;
-                let w_backoff = backoff + bigram_weight(b, c);
+                let w_bo_base = bigram_weight(b, c);
+                let w_backoff = orig_bo + w_bo_base;
                 let contribution = (-w).exp() * (w - w_backoff).abs();
-                contribution >= tri_threshold
+                let keep = contribution >= tri_threshold;
+                if !keep {
+                    dropped_prob += (-w).exp();
+                    dropped_bo_mass += (-w_bo_base).exp();
+                }
+                keep
             });
+            // Renormalize backoff weight so kept + backed-off rows preserve mass.
+            if dropped_prob > 0.0 && dropped_bo_mass > 0.0 {
+                let new_lambda =
+                    ((-orig_bo).exp() + dropped_prob / dropped_bo_mass).clamp(1e-15, 1.0);
+                if let Some(slot) = t.trigram_backoff.get_mut(i) {
+                    *slot = (-new_lambda.ln()) as f32;
+                }
+            }
         }
     }
 
@@ -108,14 +124,28 @@ fn main() {
     // backoff plus the continuation unigram.
     if bi_threshold > 0.0 {
         for a in 0..t.bigrams.len() {
-            let backoff = t.backoff.get(a).copied().unwrap_or(0.0) as f64;
-            let unigram = unigram_snapshot.clone();
+            let orig_bo = t.backoff.get(a).copied().unwrap_or(0.0) as f64;
+            let mut dropped_prob = 0.0f64;
+            let mut dropped_bo_mass = 0.0f64;
             t.bigrams[a].retain(|&(b, w)| {
                 let w = w as f64;
-                let w_backoff = backoff + unigram.get(b as usize).copied().unwrap_or(0.0) as f64;
+                let w_bo_base = unigram_snapshot.get(b as usize).copied().unwrap_or(0.0) as f64;
+                let w_backoff = orig_bo + w_bo_base;
                 let contribution = (-w).exp() * (w - w_backoff).abs();
-                contribution >= bi_threshold
+                let keep = contribution >= bi_threshold;
+                if !keep {
+                    dropped_prob += (-w).exp();
+                    dropped_bo_mass += (-w_bo_base).exp();
+                }
+                keep
             });
+            if dropped_prob > 0.0 && dropped_bo_mass > 0.0 {
+                let new_lambda =
+                    ((-orig_bo).exp() + dropped_prob / dropped_bo_mass).clamp(1e-15, 1.0);
+                if let Some(slot) = t.backoff.get_mut(a) {
+                    *slot = (-new_lambda.ln()) as f32;
+                }
+            }
         }
     }
 

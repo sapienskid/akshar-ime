@@ -5,11 +5,16 @@
   "type": "module",
   "main": "./pkg/akshar_ime.js",
   "types": "./pkg/akshar_ime.d.ts",
+  "exports": {
+    ".": {
+      "types": "./pkg/akshar_ime.d.ts",
+      "import": "./pkg/akshar_ime.js"
+    },
+    "./pkg/*": "./pkg/*"
+  },
   "files": [
     "pkg/",
-    "../engine-js/akshar-ime.js",
-    "../../docs/MANUAL.md",
-    "../../README.md"
+    "README.md"
   ],
   "keywords": ["devanagari", "ime", "transliteration", "wasm", "input-method"],
   "license": "MIT",

@@ -34,8 +34,8 @@ export const AksharIME = {
    * @param {Object} opts
    * @param {string} opts.modelUrl - URL to akshar_wasm.model, the unified
    *   container (required). A bare translit_model.bin is still accepted.
-   * @param {string} [opts.lexiconUrl] - URL to roman_lexicon.bin (optional, +25MB gzipped)
-   * @param {string} [opts.rerankerUrl] - URL to reranker_weights.json (optional)
+   * @param {string} [opts.lexiconUrl] - Deprecated/ignored (unified container embeds lexicon).
+   * @param {string} [opts.rerankerUrl] - Deprecated/ignored (unified container embeds weights).
    * @param {string} [opts.wasmUrl] - Override wasm pkg URL (default: auto)
    * @returns {Promise<WasmEngine>}
    */
@@ -75,7 +75,10 @@ export const AksharIME = {
         if (typeof opts.storage.set === 'function') {
           engine.setSaveHandler((b64) => {
             try {
-              opts.storage.set(b64);
+              const res = opts.storage.set(b64);
+              if (res && typeof res.catch === 'function') {
+                res.catch((e) => console.warn('[AksharIME] async storage.set failed:', e));
+              }
             } catch (e) {
               console.warn('[AksharIME] failed to save state to custom storage:', e);
             }
@@ -87,7 +90,11 @@ export const AksharIME = {
       this.version = getVersion();
       console.info(`[AksharIME] ready v${this.version} vocab=${engine.vocabSize()} learned=${engine.learnedCount()}`);
       return engine;
-    })();
+    })().catch((e) => {
+      // Allow retrying init() after transient network/load errors.
+      this._ready = null;
+      throw e;
+    });
 
     return this._ready;
   },
@@ -128,6 +135,9 @@ export const AksharIME = {
       suggestions: [],
       lastWord: '',
       lastWordRange: null,
+      blurTimer: null,
+      lastInputAt: 0,
+      rawMode: false,
     };
 
     this._injectStyles();
@@ -138,15 +148,56 @@ export const AksharIME = {
     box.style.display = 'none';
     document.body.appendChild(box);
 
+    const getInputCaretRect = (target) => {
+      const pos = target.selectionStart ?? target.value.length;
+      const style = window.getComputedStyle(target);
+      const mirror = document.createElement('div');
+      const props = [
+        'boxSizing', 'width', 'height', 'overflowX', 'overflowY',
+        'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+        'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+        'fontStyle', 'fontVariant', 'fontWeight', 'fontStretch', 'fontSize',
+        'fontSizeAdjust', 'lineHeight', 'fontFamily', 'textAlign', 'textTransform',
+        'textIndent', 'textDecoration', 'letterSpacing', 'wordSpacing', 'tabSize',
+      ];
+      props.forEach((p) => { mirror.style[p] = style[p]; });
+      mirror.style.position = 'absolute';
+      mirror.style.visibility = 'hidden';
+      mirror.style.pointerEvents = 'none';
+      mirror.style.whiteSpace = target.tagName === 'INPUT' ? 'pre' : 'pre-wrap';
+      mirror.style.wordWrap = 'break-word';
+      const rect = target.getBoundingClientRect();
+      mirror.style.left = `${rect.left + window.scrollX}px`;
+      mirror.style.top = `${rect.top + window.scrollY}px`;
+      mirror.textContent = target.value.slice(0, pos);
+      const marker = document.createElement('span');
+      marker.textContent = target.value.slice(pos) || '.';
+      mirror.appendChild(marker);
+      document.body.appendChild(mirror);
+      const mRect = marker.getBoundingClientRect();
+      const scrollLeft = target.scrollLeft || 0;
+      const scrollTop = target.scrollTop || 0;
+      document.body.removeChild(mirror);
+      const left = Math.min(Math.max(rect.left, mRect.left - scrollLeft), rect.right - 20);
+      const top = Math.min(Math.max(rect.top, mRect.bottom - scrollTop), rect.bottom);
+      return { left: left + window.scrollX, top: top + window.scrollY + 4 };
+    };
+
     const updatePosition = () => {
       if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-        // For inputs, position below the element
-        const r = el.getBoundingClientRect();
-        box.style.left = `${r.left + window.scrollX}px`;
-        box.style.top = `${r.bottom + window.scrollY + 4}px`;
-        box.style.minWidth = `${Math.max(160, r.width * 0.6)}px`;
+        try {
+          const pos = getInputCaretRect(el);
+          box.style.left = `${pos.left}px`;
+          box.style.top = `${pos.top}px`;
+          box.style.minWidth = '160px';
+        } catch {
+          const r = el.getBoundingClientRect();
+          box.style.left = `${r.left + window.scrollX}px`;
+          box.style.top = `${r.bottom + window.scrollY + 4}px`;
+          box.style.minWidth = `${Math.max(160, r.width * 0.6)}px`;
+        }
       } else {
-        // contenteditable: try caret position
+        // contenteditable: caret position
         const sel = window.getSelection();
         if (sel && sel.rangeCount) {
           const range = sel.getRangeAt(0).cloneRange();
@@ -207,51 +258,111 @@ export const AksharIME = {
       }
     };
 
+    const replaceRange = (start, end, insertText) => {
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        el.focus();
+        el.setSelectionRange(start, end);
+        // execCommand('insertText') preserves browser Ctrl+Z undo & React/framework input events.
+        let inserted = false;
+        try {
+          inserted = document.execCommand('insertText', false, insertText);
+        } catch {}
+        if (!inserted) {
+          if (typeof el.setRangeText === 'function') {
+            el.setRangeText(insertText, start, end, 'end');
+          } else {
+            const val = el.value;
+            el.value = val.slice(0, start) + insertText + val.slice(end);
+            const newPos = start + insertText.length;
+            el.setSelectionRange(newPos, newPos);
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return true;
+      }
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return false;
+      const range = sel.getRangeAt(0);
+      const node = range.startContainer;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return false;
+      const targetRange = document.createRange();
+      targetRange.setStart(node, start);
+      targetRange.setEnd(node, end);
+      sel.removeAllRanges();
+      sel.addRange(targetRange);
+      let inserted = false;
+      try {
+        inserted = document.execCommand('insertText', false, insertText);
+      } catch {}
+      if (!inserted) {
+        const text = node.textContent || '';
+        node.textContent = text.slice(0, start) + insertText + text.slice(end);
+        const r = document.createRange();
+        r.setStart(node, start + insertText.length);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    };
+
+    const getLeftContextToken = () => {
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const pos = el.selectionStart ?? el.value.length;
+        return el.value.slice(0, pos).split(/\s+/).pop() || '';
+      }
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return '';
+      const range = sel.getRangeAt(0);
+      const text = range.startContainer.textContent || '';
+      return text.slice(0, range.startOffset).split(/\s+/).pop() || '';
+    };
+
+    const isLiteralDotContext = (token) => {
+      const t = token.toLowerCase();
+      return (
+        state.rawMode ||
+        t.includes('://') ||
+        t.startsWith('www.') ||
+        t.includes('@') ||
+        t.includes('#') ||
+        t.includes('_') ||
+        /\d$/.test(t) ||
+        /^(?:a\.m|p\.m|e\.g|i\.e|dr|mr|mrs|etc|vs)$/i.test(t)
+      );
+    };
+
     const insertPurnabiram = (trailing = '') => {
       const purna = '।';
       const danda = '॥';
       if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-        const val = el.value;
-        const pos = el.selectionStart ?? val.length;
-        const prev = val.slice(pos - 1, pos);
+        const pos = el.selectionStart ?? el.value.length;
+        const prev = el.value.slice(pos - 1, pos);
         if (prev === purna) {
-          el.value = val.slice(0, pos - 1) + danda + trailing + val.slice(pos);
-          const newPos = pos + trailing.length;
-          el.setSelectionRange(newPos, newPos);
+          replaceRange(pos - 1, pos, danda + trailing);
         } else if (prev === danda) {
-          el.value = val.slice(0, pos - 1) + '...' + trailing + val.slice(pos);
-          const newPos = pos + 2 + trailing.length;
-          el.setSelectionRange(newPos, newPos);
+          replaceRange(pos - 1, pos, '...' + trailing);
         } else {
-          el.value = val.slice(0, pos) + purna + trailing + val.slice(pos);
-          const newPos = pos + 1 + trailing.length;
-          el.setSelectionRange(newPos, newPos);
+          replaceRange(pos, pos, purna + trailing);
         }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
       } else {
         const sel = window.getSelection();
-        if (sel && sel.rangeCount) {
-          const range = sel.getRangeAt(0);
-          const node = range.startContainer;
-          if (node && node.nodeType === Node.TEXT_NODE) {
-            const offset = range.startOffset;
-            const text = node.textContent || '';
-            const prev = text.slice(offset - 1, offset);
-            if (prev === purna) {
-              node.textContent = text.slice(0, offset - 1) + danda + trailing + text.slice(offset);
-              range.setStart(node, offset + trailing.length);
-              range.collapse(true);
-            } else {
-              node.textContent = text.slice(0, offset) + purna + trailing + text.slice(offset);
-              range.setStart(node, offset + 1 + trailing.length);
-              range.collapse(true);
-            }
-            sel.removeAllRanges();
-            sel.addRange(range);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-          }
+        if (!sel || !sel.rangeCount) return;
+        const range = sel.getRangeAt(0);
+        const node = range.startContainer;
+        if (!node || node.nodeType !== Node.TEXT_NODE) return;
+        const offset = range.startOffset;
+        const prev = (node.textContent || '').slice(offset - 1, offset);
+        if (prev === purna) {
+          replaceRange(offset - 1, offset, danda + trailing);
+        } else if (prev === danda) {
+          replaceRange(offset - 1, offset, '...' + trailing);
+        } else {
+          replaceRange(offset, offset, purna + trailing);
         }
       }
+      if (typeof engine.setContextWord === 'function') engine.setContextWord('।');
     };
 
     const commit = (index, appendSpace = false, trailingText = '') => {
@@ -262,38 +373,25 @@ export const AksharIME = {
       if (!info) return;
 
       const insertText = (appendSpace ? dev + ' ' : dev) + trailingText;
+      if (!replaceRange(info.start, info.end, insertText)) return;
 
-      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-        const before = info.value.slice(0, info.start);
-        const after = info.value.slice(info.end);
-        el.value = before + insertText + after;
-        const newPos = before.length + insertText.length;
-        el.setSelectionRange(newPos, newPos);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      } else {
-        // contenteditable: replace text node slice
-        const node = window.getSelection().getRangeAt(0).startContainer;
-        if (node && node.nodeType === Node.TEXT_NODE) {
-          const before = node.textContent.slice(0, info.start);
-          const after = node.textContent.slice(info.end);
-          node.textContent = before + insertText + after;
-          const newOffset = before.length + insertText.length;
-          const r = document.createRange();
-          r.setStart(node, newOffset);
-          r.collapse(true);
-          const sel = window.getSelection();
-          sel.removeAllRanges();
-          sel.addRange(r);
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-      }
       engine.confirm(roman.toLowerCase(), dev);
+      if (trailingText.includes('।') || trailingText.includes('?') || trailingText.includes('!')) {
+        if (typeof engine.setContextWord === 'function') engine.setContextWord('।');
+      }
       if (state.opts.onCommit) state.opts.onCommit(roman, dev);
       hide();
       el.focus();
     };
 
     const onInput = () => {
+      state.lastInputAt = Date.now();
+      if (state.rawMode) { hide(); return; }
+      const tok = getLeftContextToken();
+      if (isLiteralDotContext(tok) && !/^[a-zA-Z]+$/.test(tok)) {
+        hide();
+        return;
+      }
       const info = getWordInfo();
       if (!info || info.word.length < 1) { hide(); return; }
       state.lastWord = info.word;
@@ -306,8 +404,22 @@ export const AksharIME = {
     };
 
     const onKeyDown = (e) => {
-      // Purna biram (।) and double danda (॥)
+      // Toggle raw English pass-through mode via Alt+E (leaves browser shortcuts untouched).
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        state.rawMode = !state.rawMode;
+        if (state.rawMode) hide();
+        else onInput();
+        return;
+      }
+
+      // Purna biram (।) and double danda (॥), bypassed in URLs/emails/decimals/raw mode.
       if (e.key === '.' || e.key === '|') {
+        const tok = getLeftContextToken();
+        if (e.key === '.' && isLiteralDotContext(tok)) {
+          hide();
+          return;
+        }
         e.preventDefault();
         if (state.suggestions.length && box.style.display !== 'none') {
           commit(state.selected, false, '।');
@@ -328,6 +440,10 @@ export const AksharIME = {
         e.preventDefault();
         state.selected = (state.selected - 1 + state.suggestions.length) % state.suggestions.length;
         render();
+      } else if (e.key === 'Enter' && e.shiftKey) {
+        // Shift+Enter commits raw Latin text unchanged.
+        e.preventDefault();
+        hide();
       } else if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
         commit(state.selected, false);
@@ -352,27 +468,47 @@ export const AksharIME = {
 
     const onBlur = () => {
       // delay hide to allow click on suggestion
-      setTimeout(() => hide(), 180);
+      if (state.blurTimer) clearTimeout(state.blurTimer);
+      state.blurTimer = setTimeout(() => {
+        state.blurTimer = null;
+        hide();
+      }, 180);
+    };
+
+    const onFocus = () => {
+      if (state.blurTimer) {
+        clearTimeout(state.blurTimer);
+        state.blurTimer = null;
+      }
     };
 
     const onKeyUp = (e) => {
-      // also catch typing that doesn't fire input (IME edge)
-      if (e.key.length === 1 && /[a-zA-Z]/.test(e.key)) onInput();
+      // Only fire fallback when `input` didn't already run for this keystroke.
+      if (e.key.length === 1 && /[a-zA-Z]/.test(e.key) && Date.now() - state.lastInputAt > 30) {
+        onInput();
+      }
     };
 
     el.addEventListener('input', onInput);
     el.addEventListener('keyup', onKeyUp);
     el.addEventListener('keydown', onKeyDown);
     el.addEventListener('blur', onBlur);
+    el.addEventListener('focus', onFocus);
     el.addEventListener('click', onInput);
 
     // expose destroy
     const destroy = () => {
+      if (state.blurTimer) {
+        clearTimeout(state.blurTimer);
+        state.blurTimer = null;
+      }
       el.removeEventListener('input', onInput);
       el.removeEventListener('keyup', onKeyUp);
       el.removeEventListener('keydown', onKeyDown);
       el.removeEventListener('blur', onBlur);
+      el.removeEventListener('focus', onFocus);
       el.removeEventListener('click', onInput);
+      delete el.dataset.aksharAttached;
       box.remove();
     };
 
@@ -392,11 +528,21 @@ export const AksharIME = {
       if (el.dataset.aksharAttached) return;
       handles.push(this.attach(el, opts));
     });
-    // Also watch for dynamically added elements
-    const obs = new MutationObserver(() => {
-      document.querySelectorAll(selector).forEach(el => {
-        if (!el.dataset.aksharAttached) handles.push(this.attach(el, opts));
-      });
+    // Watch only newly added element nodes instead of rescanning the full DOM.
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.matches && node.matches(selector) && !node.dataset.aksharAttached) {
+            handles.push(this.attach(node, opts));
+          }
+          if (node.querySelectorAll) {
+            node.querySelectorAll(selector).forEach((el) => {
+              if (!el.dataset.aksharAttached) handles.push(this.attach(el, opts));
+            });
+          }
+        }
+      }
     });
     obs.observe(document.body, { childList: true, subtree: true });
     return { handles, observer: obs };

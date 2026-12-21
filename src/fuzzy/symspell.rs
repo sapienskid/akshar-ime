@@ -44,15 +44,6 @@ impl SymSpell {
     /// independent of the main dictionary size, making it extremely fast.
     pub fn lookup(&self, input: &str) -> HashSet<WordId> {
         let mut candidates = HashSet::new();
-
-        // Check for an exact match first
-        if let Some(word_ids) = self.deletes.get(input) {
-            for &id in word_ids {
-                candidates.insert(id);
-            }
-        }
-
-        // Check for matches within the edit distance
         let edits = self.generate_edits(input);
         for edit in edits {
             if let Some(word_ids) = self.deletes.get(&edit) {
@@ -72,27 +63,48 @@ impl SymSpell {
         self.deletes.is_empty()
     }
 
-    /// Generates all unique string variants within the max_edit_distance.
-    /// This includes the original string itself.
+    /// Generates all unique non-empty delete variants within the effective edit
+    /// distance (distance 0 included). Caps deletions on long words to avoid
+    /// unbounded memory growth and restricts short words (<= 4 chars) to dist 1.
     fn generate_edits(&self, word: &str) -> HashSet<String> {
+        const MAX_PREFIX_CHARS: usize = 8;
         let mut edits = HashSet::new();
+        if word.is_empty() {
+            return edits;
+        }
+        let char_count = word.chars().count();
         edits.insert(word.to_string()); // Distance 0
+        if char_count <= 2 || self.max_edit_distance == 0 {
+            return edits;
+        }
 
-        let mut current_edits = edits.clone();
+        let effective_dist = if char_count <= 4 {
+            self.max_edit_distance.min(1)
+        } else {
+            self.max_edit_distance
+        };
+        let mut current_edits = vec![word.to_string()];
 
-        for _ in 0..self.max_edit_distance {
+        for _ in 0..effective_dist {
             let mut next_edits = HashSet::new();
             for edit in current_edits {
-                // Delete by Unicode scalar position, not raw bytes, so Indic script
-                // strings do not panic on non-ASCII character boundaries.
-                for (i, _) in edit.char_indices() {
+                if edit.chars().count() <= 1 {
+                    continue;
+                }
+                // Delete by Unicode scalar position, capped to a short prefix
+                // so very long words do not explode into hundreds of entries.
+                for (seen_chars, (i, _)) in edit.char_indices().enumerate() {
+                    if seen_chars >= MAX_PREFIX_CHARS {
+                        break;
+                    }
                     let mut deleted_variant = edit.clone();
                     deleted_variant.remove(i);
-                    next_edits.insert(deleted_variant);
+                    if !deleted_variant.is_empty() && edits.insert(deleted_variant.clone()) {
+                        next_edits.insert(deleted_variant);
+                    }
                 }
             }
-            edits.extend(next_edits.clone());
-            current_edits = next_edits;
+            current_edits = next_edits.into_iter().collect();
         }
 
         edits

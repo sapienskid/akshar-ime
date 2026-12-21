@@ -229,42 +229,42 @@ impl Trainer {
         // Use `aks_with_eow` so the </w> token participates in bigram and
         // trigram counts — this closes the trigram probability mass and lets
         // the LM penalise implausible word endings.
-        for w in aks_with_eow.windows(2) {
-            let (b, c) = (w[0], w[1]);
-            match self.bigram_counts.entry((b, c)) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(lmw);
-                    self.continuation[c as usize] += 1;
-                    self.distinct_bigrams += 1;
-                }
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    *o.get_mut() += lmw;
-                }
-            }
-        }
-        for w in aks_with_eow.windows(3) {
-            let (a, b, c) = (w[0], w[1], w[2]);
-            match self.trigram_counts.entry((a, b, c)) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(lmw);
-                    *self.trigram_successors.entry((a, b)).or_insert(0) += 1;
-                    // Track N1+(•,b,c): count of distinct a for each (b,c).
-                    // This is the correct lower-order estimate for the trigram→bigram
-                    // KN backoff, per Chen & Goodman (1999) §4.
-                    match self.bigram_cont_right.entry((b, c)) {
-                        std::collections::hash_map::Entry::Vacant(vv) => {
-                            vv.insert(1);
-                            // First time (b,c) appears — increment the denominator for b.
-                            self.total_bigram_cont[b as usize] += 1;
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut oo) => {
-                            *oo.get_mut() += 1;
-                            self.total_bigram_cont[b as usize] += 1;
-                        }
+        // Guard continuation type counts on `lmw > 0` so zero-weight LM ingestion
+        // cannot inflate KN continuation numerators/denominators.
+        if lmw > 0 {
+            for w in aks_with_eow.windows(2) {
+                let (b, c) = (w[0], w[1]);
+                match self.bigram_counts.entry((b, c)) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(lmw);
+                        self.continuation[c as usize] += 1;
+                        self.distinct_bigrams += 1;
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        *o.get_mut() += lmw;
                     }
                 }
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    *o.get_mut() += lmw;
+            }
+            for w in aks_with_eow.windows(3) {
+                let (a, b, c) = (w[0], w[1], w[2]);
+                match self.trigram_counts.entry((a, b, c)) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(lmw);
+                        *self.trigram_successors.entry((a, b)).or_insert(0) += 1;
+                        match self.bigram_cont_right.entry((b, c)) {
+                            std::collections::hash_map::Entry::Vacant(vv) => {
+                                vv.insert(1);
+                                self.total_bigram_cont[b as usize] += 1;
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut oo) => {
+                                *oo.get_mut() += 1;
+                                self.total_bigram_cont[b as usize] += 1;
+                            }
+                        }
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        *o.get_mut() += lmw;
+                    }
                 }
             }
         }
@@ -589,25 +589,19 @@ impl Trainer {
                 .sum();
             let lambda = (disc_sum / c_ab).clamp(1e-15, 1.0);
             trigram_backoff.push((-lambda.ln()) as f32);
-            let denom_b = cont_total.get(b as usize).copied().unwrap_or(0) as f64;
-            let dist_b = cont_distinct.get(b as usize).copied().unwrap_or(1).max(1) as f64;
             let mut v = Vec::with_capacity(list.len());
             for &(c, cnt) in list {
                 let d = Self::discount_for(cnt, d1_tri, d2_tri, d3_tri);
                 let disc = (cnt as f64 - d).max(0.0) / c_ab;
-                // Correct normalized KN lower-order: continuation probability P_cont(c | b).
-                let n1_bc = self.bigram_cont_right.get(&(b, c)).copied().unwrap_or(0) as f64;
-                let p_cont = if denom_b > 0.0 {
-                    let smooth = 0.5 / dist_b;
-                    (n1_bc + smooth) / (denom_b + 0.5)
-                } else {
-                    // b never appears as a middle element; fall back to KN unigram.
-                    (-model.unigram_kn.get(c as usize).copied().unwrap_or(12.0) as f64).exp()
-                };
-                let p = disc + lambda * p_cont;
+                // Interpolate against the exact lower-order distribution stored
+                // and queried at inference time (`model.bigram_weight(b, c)`),
+                // keeping train, prune, and decode distributions normalized.
+                let p_big = (-model.bigram_weight(b, c)).exp();
+                let p = disc + lambda * p_big;
                 let w = if p > 0.0 { -p.ln() } else { 50.0 };
                 v.push((c, w as f32));
             }
+            let _ = (cont_total.get(b as usize), cont_distinct.get(b as usize));
             v.sort_by_key(|(id, _)| *id);
             trigram_keys.push((a, b));
             trigrams.push(v);

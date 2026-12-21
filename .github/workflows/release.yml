@@ -52,9 +52,13 @@ jobs:
           cp packages/engine-wasm/pkg/akshar_ime.d.ts dist/
           cp packages/engine-wasm/pkg/akshar_ime_bg.wasm.d.ts dist/
           cp packages/engine-js/akshar-ime.js dist/
-          # NOTE: tar resolves each -C relative to the previous one, so the
-          # second path is relative to packages/engine-wasm/pkg.
-          tar -czf dist/akshar-ime-wasm.tar.gz -C packages/engine-wasm/pkg . -C ../../engine-js akshar-ime.js
+          # Preserve relative package layout so akshar-ime.js's import
+          # (`../engine-wasm/pkg/akshar_ime.js`) resolves out of the box.
+          rm -rf dist/wasm-pkg && mkdir -p dist/wasm-pkg/engine-wasm/pkg dist/wasm-pkg/engine-js
+          cp -r packages/engine-wasm/pkg/. dist/wasm-pkg/engine-wasm/pkg/
+          cp packages/engine-js/akshar-ime.js dist/wasm-pkg/engine-js/
+          tar -czf dist/akshar-ime-wasm.tar.gz -C dist/wasm-pkg engine-wasm engine-js
+          rm -rf dist/wasm-pkg
 
           # Native Linux artifacts.  aksar.model is NOT here: it is built from
           # the 1.8 GB corpus, which CI does not have (data/ is gitignored), so

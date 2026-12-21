@@ -177,14 +177,20 @@ impl WasmEngine {
         Ok(base64_encode(&bytes))
     }
 
-    /// Import learned state from base64 string.
+    /// Import learned state from base64 string (persists before committing in-memory swap).
     #[wasm_bindgen(js_name = importState)]
     pub fn import_state(&mut self, b64: &str) -> Result<(), JsValue> {
         let bytes = base64_decode(b64).map_err(|e| JsValue::from_str(&e))?;
-        self.inner
-            .load_learned_state_from_bytes(&bytes)
+        let state = crate::persistence::SerializableState::from_bytes(&bytes)
             .map_err(|e| JsValue::from_str(&format!("import failed: {}", e)))?;
-        self.save_to_storage().map_err(|e| JsValue::from_str(&e))?;
+        let state_b64 = base64_encode(
+            &state
+                .to_bytes()
+                .map_err(|e| JsValue::from_str(&e.to_string()))?,
+        );
+        self.save_b64(&state_b64)
+            .map_err(|e| JsValue::from_str(&e))?;
+        state.apply_to_engine(&mut self.inner);
         Ok(())
     }
 
@@ -197,12 +203,8 @@ impl WasmEngine {
         if let Some(ref cb) = self.save_callback {
             cb.call1(&JsValue::NULL, &JsValue::from_str(""))
                 .map_err(|e| JsValue::from_str(&format!("{:?}", e)))?;
-        } else {
-            self.save_to_storage().map_err(|e| JsValue::from_str(&e))?;
-            // Also clear storage key
-            if let Some(storage) = local_storage() {
-                let _ = storage.remove_item(STORAGE_KEY);
-            }
+        } else if let Some(storage) = local_storage() {
+            let _ = storage.remove_item(STORAGE_KEY);
         }
         Ok(())
     }
@@ -225,23 +227,27 @@ fn local_storage() -> Option<web_sys::Storage> {
 }
 
 impl WasmEngine {
+    fn save_b64(&self, b64: &str) -> Result<(), String> {
+        if let Some(ref cb) = self.save_callback {
+            cb.call1(&JsValue::NULL, &JsValue::from_str(b64))
+                .map_err(|e| format!("{:?}", e))?;
+            return Ok(());
+        }
+        let storage = local_storage().ok_or("no localStorage")?;
+        // localStorage has ~5MB limit; surface quota failures instead of dropping silently.
+        storage
+            .set_item(STORAGE_KEY, b64)
+            .map_err(|_| "localStorage set failed (quota exceeded or unavailable)".to_string())?;
+        Ok(())
+    }
+
     fn save_to_storage(&self) -> Result<(), String> {
         let bytes = self
             .inner
             .learned_state_to_bytes()
             .map_err(|e| e.to_string())?;
         let b64 = base64_encode(&bytes);
-        if let Some(ref cb) = self.save_callback {
-            cb.call1(&JsValue::NULL, &JsValue::from_str(&b64))
-                .map_err(|e| format!("{:?}", e))?;
-            return Ok(());
-        }
-        let storage = local_storage().ok_or("no localStorage")?;
-        // localStorage has ~5MB limit; bincode of learned trie is tiny (<100KB for thousands of words)
-        storage
-            .set_item(STORAGE_KEY, &b64)
-            .map_err(|_| "localStorage set failed".to_string())?;
-        Ok(())
+        self.save_b64(&b64)
     }
 
     fn restore_from_storage(&mut self) -> Result<(), String> {
@@ -437,7 +443,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
             out.push(n as u8);
         }
         if pad > 0 && chunk[3] != b'=' {
-            // invalid but ignore
+            return Err("invalid base64 padding".into());
         }
     }
     Ok(out)

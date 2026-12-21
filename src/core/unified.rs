@@ -281,6 +281,9 @@ impl UnifiedModel {
         if model.magic != UNIFIED_MAGIC {
             return Err("Invalid magic header: not an Akshar unified model".into());
         }
+        if !model.validate() {
+            return Err("Unified model failed structural validation".into());
+        }
         model.translit.build_trigram_index();
         if let Some(ref mut eng) = model.eng_translit {
             eng.build_trigram_index();
@@ -300,9 +303,25 @@ impl UnifiedModel {
     }
 
     pub fn validate(&self) -> bool {
+        let tr = &self.translit;
+        let parallel_ok = tr.trigram_keys.len() == tr.trigrams.len()
+            && tr.trigrams.len() == tr.trigram_backoff.len()
+            && self.dense_mean.len() == self.dense_std.len()
+            && self
+                .dense_lang_weights
+                .iter()
+                .all(|lw| lw.len() == self.dense_weights.len())
+            && self.sparse_scale.is_finite()
+            && self.sparse_scale >= 0.0
+            && self.eng_translit.as_ref().is_none_or(|eng| eng.validate())
+            && self
+                .lexicon
+                .as_ref()
+                .is_none_or(|l| l.langs.len() <= crate::core::lexicon::MAX_LANGS);
         self.magic == UNIFIED_MAGIC
             && (1..=UNIFIED_VERSION).contains(&self.version)
-            && self.translit.validate()
+            && tr.validate()
+            && parallel_ok
             && !self.sparse_reranker_table.is_empty()
             && (!self.vocab_freq.is_empty() || self.lexicon.is_some())
     }
@@ -659,6 +678,7 @@ mod tests {
     fn v7_round_trips_languages_and_v6_loads_language_blind() {
         let mut m = tiny_model();
         m.langs = vec!["hin".into(), "nep".into()];
+        m.dense_weights = vec![0.0; 3];
         m.dense_lang_weights = vec![vec![0.5; 3], vec![-0.25; 3]];
         m.gamma_auto = Some(0.6);
         m.gamma_lang = vec![1.0, 0.3];

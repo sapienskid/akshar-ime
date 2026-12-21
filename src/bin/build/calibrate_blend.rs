@@ -171,6 +171,11 @@ fn main() -> Result<()> {
         }
     }
     eprintln!("{} native validation cases", cases.len());
+    anyhow::ensure!(
+        !cases.is_empty(),
+        "no validation cases matched in {} (pass --all-valid to include all sources)",
+        valid.display()
+    );
 
     let mut container = UnifiedModel::load(&model).map_err(|e| anyhow::anyhow!("{e}"))?;
     let blind = sweep(&model, &cases, false, threads)?;

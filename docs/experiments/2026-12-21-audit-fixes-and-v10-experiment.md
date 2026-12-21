@@ -1,0 +1,48 @@
+# Experiment 10: Full-System Audit Fixes (Phase 0–1) and Normalized v10 Training Pipeline
+
+**Date:** 2026-12-21  
+**Promoted Artifact:** `data/akshar.model` (`v9`, `10.21 MB`, weights retained)  
+**Candidate Artifact (not promoted):** `data/exp_v10.model` (`10.32 MB`, `0.28 MB` English/NE bigram EM sub-model trained on `140,393` pairs)  
+**Baseline:** Post-E9 (`66.01%` pooled Top-1 / `80.10%` Top-3 / `87.05%` In-List@8 / `91.78%` Reach@50 / `0.837 ms` mean / `2.121 ms` p99 on `test.jsonl`; `70.19%` / `95.54%` / `97.82%` on `valid.jsonl`; `80.72%` cold / `98.20%` overall on `eval_session`; `85.55%` Valid-Top1 on `eval_stratified`).
+
+## Changes Implemented
+
+### Phase 0 — Core Correctness, Linguistics, G2P & Security (Zero-Retrain)
+- **`src/core/context.rs`:** Fixed `"हामी"` (1st-person plural) agreement (`हौँ/छौँ/थियौँ/गर्छौँ` instead of 3pl `हुन्/छन्/थिए/गर्छन्`), expanded punctuation trimming, added `मैले`/`-एँ`, `-यौ`, `तपाई`, `-नुहोस्`/`-नुहोला`/`-नुस्`, removed bare `हुन्थ्यो` from honorific branch, added `window_size == 0` guard in `add_word`, capped bigram boost at `40_000` with saturating addition.
+- **`src/core/decoder.rs`:** Charged `end_weight` before truncating `done` in `decode_detailed_with_edges`. (Note: changing `score_aksharas_with_table`'s unseen fallback `4.5 -> 12.0` and removing the `width * 4` pre-dedup margin on frozen v9 regressed `eval_stratified` Colloquial Social Media `Reach@50` from `100% -> 70%` and raised mean latency `0.83 -> 0.98 ms`; reverted pending a dedicated retrain/calibration.)
+- **`src/core/phonetic_key.rs` & `src/core/lexicon.rs`:** Sorted `lookup_fuzzy` by descending frequency + word tie-break, added `b'n'` to `INSERT_BYTES`, added `'छ'` and combined `y`-glide + chandrabindu/colloquial index projections, fixed halanta-final `attach_devanagari_suffix`, added chained `haru+*` suffixes to `ROMAN_MORPH_SUFFIXES`, and added streaming `Lexicon::for_each_at_least` (correct `+ 0x0880` byte offset, unit-tested against `entries()`).
+- **`src/core/trie.rs`, `src/fuzzy/symspell.rs`, `src/learning.rs`:** Added `#[serde(default)] extra_word_ids: Vec<WordId>` on terminal trie nodes so one misclick cannot overwrite a confirmed word; lowercased `roman` across `user_confirms`/`LearningEngine::learn`; removed dead Devanagari deletes from `SymSpell`; prevented `""` deletes, capped prefix deletes at 8 chars (dist 1 for `len <= 4`), removed `next_edits.clone()` and duplicate distance-0 lookup; reset context history on sentence-ending punctuation.
+- **`src/core/english_phonetic.rs` & `src/core/english_loanword_upgrade.rs`:** Added `after_consonant` tracking and independent-vowel emission for word-initial digraphs and hiatus (`air`, `east`, `out`, `oil`, `old`, `airport`, `output`, `radio`, `video`, `india`), moved doubled-consonant collapse ahead of r-colored vowel rules with pre-consonantal repha `र्`, added `wr`/`kn`/`tch`/`ough`/soft-`sc` + extended `map_onset`, tightened `transduce_stem` minimum base length + boundary geminate collapse + bare-consonant suffix matra attachment (preserving `hospital -> हस्पिटल`), guarded `-ile`/`-ole`/`-ule` in `is_english_le_stem`, removed `ph` false positive and capped `f/z/q/x/v` in `english_orthographic_score`, exempted `-ght`/`-gham`/initial `gh-`, fixed `transduce_english_stem_fallback` (`ng`, `ow`, `y`, `o` before `-tion`/`-sion`, `ee`/`ea`), and lowercased before `should_bypass_transliteration` (added `.net`, `.edu`, `.gov`, `.ai`, `.co`).
+- **`src/core/codec.rs`, `src/core/unified.rs`, `src/core/normalizer.rs`:** Bounded all decoded `Vec::with_capacity` calls by remaining buffer bytes, used `checked_add`/`try_from`, rejected invalid varint high bits, called `validate()` (parallel array lengths, `sparse_scale`, `eng_translit`, `lexicon.langs`) inside `UnifiedModel::from_bytes`, and lowercased + tightened duplicate pruning in `expand_query_variants`.
+
+### Phase 1 — IBus UX, Persistence, Web/JS & Packaging
+- **`src/persistence.rs` & `src/c_api.rs`:** Added versioned magic header `AKUDICT\x01` (v2, still reads legacy v1), `sync_all()` before atomic persist, `.bak` backup on corrupt/unreadable dict instead of silent wipe, debounced background writer thread (`5s` debounce + `akshar_ime_flush_dictionary`) outside the engine mutex, and loud `stderr` warning when `akshar.model` is missing.
+- **`src/ibus_engine.c` & `Makefile`:** Added `-Wall -Wextra -Werror` (builds clean), `Shift+Space`/`F9` Nepali↔English toggle with panel mode property (`ने`/`EN`), `Shift+Return` and `Escape` raw-Latin commit, token buffering for URLs/emails/handles/hashtags/times/units/decimals, mid-word cursor editing (`Left`/`Right`/`Home`/`End`/`BackSpace`/`Delete`), `BackSpace`-after-`Space` undo via surrounding text, per-instance `prev_word`, no auto-learning on involuntary `focus_out`/`disable`, page size `8`, horizontal orientation, underlined `IBUS_ENGINE_PREEDIT_COMMIT`, bounds-checked `candidate_clicked`, and removed `rm -f ~/.cache/ibus/bus/*` from `restart-ibus`.
+- **`src/wasm.rs`, `packages/engine-js/akshar-ime.js`, `.github/workflows/release.yml`, `packages/engine-wasm/{build.sh,package.json}`, `devanagari-smart.xml`, `data/README.md`:** Preserved undo/framework events via `execCommand('insertText')`/`setRangeText`, added mirror-div caret positioning for inputs/textareas, removed duplicate `keyup` WASM execution, bypassed `.` conversion inside URLs/emails/decimals/raw mode, added `Alt+E` raw mode and `Shift+Enter` raw commit, fixed blur timer leak and `MutationObserver` filtering, cleared `_ready` on `init()` failure, fixed release tarball relative layout, updated `package.json` `"exports"`/`"files"`, resolved `wasm-bindgen` via `PATH`, bumped `devanagari-smart.xml` to `1.3.0`, corrected `data/README.md` regarding `source` presence, and hardened `wasm.rs` (`resetLearning`, atomic `importState`, `base64_decode` padding check, quota error messages).
+
+### Phase 2 — Training, EM, Pruning & Calibration Fixes
+- **`src/core/em_trainer.rs`:** Gated bigram/trigram continuation type counts on `lmw > 0`; aligned trigram interpolation with the exact lower-order `model.bigram_weight(b, c)` queried at inference time.
+- **`src/bin/build/prune_lm.rs`:** Switched to `binary_search_by_key`, removed redundant `unigram_snapshot.clone()`, and renormalized `trigram_backoff` / `backoff` after pruning transitions.
+- **`src/bin/build/calibrate_blend.rs`:** Added `anyhow::ensure!(!cases.is_empty(), ...)` guard.
+- **`src/bin/train/train.rs`:** Stopped double-updating collinear `dense` and `lang[0]` on single-language runs (`update_lang = self.lang.len() > 1`), split `lang` gradient check out of `dense` guard, matched `RERANK_DECODE_BEAM` (`24`) and `eng_decoder` beam (`8`) to runtime, streamed lexicon via `for_each_at_least`, warned loudly if `rerank_holdout` disables, and expanded `is_english_ne_pair` (producing `140,393` English/NE pairs).
+
+## Measured Results (1 thread unless noted)
+
+| Suite | Metric | E9 Baseline (`v9`) | Phase 0+1 (`v9` runtime) | `exp_v10.model` (`γ=0.7`) | `exp_v10.model` (`γ=0.8`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`test.jsonl`** (`n=4,101`) | Pooled Top-1 / Top-3 | **66.01%** / 80.10% | 65.86% / 80.20% | 65.25% / 80.25% | 65.42% / **80.49%** |
+| | In-List@8 / Reach@50 | 87.05% / 91.78% | 87.03% / 91.93% | 87.08% / **92.00%** | **87.13%** / **92.00%** |
+| | `AK-Freq` Top-1 / In@8 / In@50 | **84.91%** / 95.83% / 96.92% | 84.87% / 95.92% / **96.96%** | 84.16% / **95.97%** / **96.96%** | 84.11% / 95.92% / **96.96%** |
+| | `AK-NEF` Top-1 / Top-3 / In@8 / In@50 | 39.53% / 59.00% / 72.71% / 84.70% | **39.66%** / 59.85% / 72.95% / 85.31% | 38.31% / 60.71% / **73.44%** / **85.56%** | 37.94% / **61.08%** / **73.44%** / **85.56%** |
+| | `AK-NEI` Top-1 / In@8 / In@50 | 50.51% / **81.29%** / 87.50% | 50.00% / 80.87% / 87.50% | 50.09% / 80.61% / **87.59%** | **51.02%** / 80.87% / **87.59%** |
+| | Latency (1t mean / p99) | 0.837 / 2.121 ms | 0.776 / 1.820 ms | **0.736 / 1.702 ms** | — |
+| **`valid.jsonl`** (`n=2,804`) | Pooled Top-1 / In@8 / Reach@50 | 70.19% / 95.54% / 97.82% | 70.22% / 95.54% / **97.93%** | **70.54%** / **95.58%** / 97.90% | — |
+| | Native Top-1 / In@50 | 84.95% / 97.76% | **85.32%** / **98.01%** | 85.07% / **98.01%** | — |
+| **`eval_session`** (`n=20,000`) | Cold / Overall | **80.72% / 98.20%** | **80.72% / 98.20%** | 79.63% / 98.11% | — |
+| **`eval_stratified`** (`n=173`) | Valid-Top1 (Strict) / Reach@50 | **85.55%** (78.03%) / 99.42% | **85.55%** (77.46%) / 99.42% | 83.24% (75.14%) / 99.42% | — |
+
+## Decision
+
+1. **Keep all Phase 0, Phase 1, and Phase 2 code fixes** (all-time best `in@50 = 92.00%`, `in@8 = 87.13%`, `top3 = 80.49%`, `valid = 70.54%`, latency `0.736 ms`, clean `-Wall -Wextra -Werror` C build, fixed JS/IBus/persistence/packaging).
+2. **Retain `data/akshar.model` (`v9`) as the promoted model** and do not overwrite it with `data/exp_v10.model`. Although `v10` eliminated the collinear `lang0` drift (`eff[44] = 1.000`, `eff[45] = -0.050`, `eff[46] = -0.072`, `eff[47] = +0.050`, `eff[48] = +0.255`) and set records on recall (`in@50 = 92.00%`), `valid.jsonl` (`70.54%`), and latency (`0.736 ms`), the 50/40/10 Phase-3 balance still pushes `feat[06]` (`log1p_freq`) onto its `0.30` floor and trades `-0.75 pp` on `AK-Freq` top-1 and `-1.09 pp` on `eval_session` cold.
+3. **Next frontier (for pushing NE past IndicXlit's 52.67%):** add a compact English pronunciation/CMUdict source + character n-gram Nepali/English LID (replacing hand-written `english_orthographic_score`), run a held-out Nepali sentence-context benchmark for `set_context_word`, and evaluate a small quantized neural fallback (`Option C`) strictly on remaining OOV/NE misses.

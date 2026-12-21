@@ -8,6 +8,10 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 struct Node {
     children: HashMap<u8, usize>,
     word_id: Option<WordId>,
+    /// Additional WordIds sharing this exact roman key (prevents a single
+    /// misclick from overwriting a heavily confirmed word).
+    #[serde(default)]
+    extra_word_ids: Vec<WordId>,
     max_freq_in_subtree: u64,
 }
 
@@ -16,8 +20,15 @@ impl Node {
         Self {
             children: HashMap::new(),
             word_id: None,
+            extra_word_ids: Vec::new(),
             max_freq_in_subtree: 0,
         }
+    }
+
+    fn all_word_ids(&self) -> impl Iterator<Item = WordId> + '_ {
+        self.word_id
+            .into_iter()
+            .chain(self.extra_word_ids.iter().copied())
     }
 }
 
@@ -96,12 +107,25 @@ impl Trie {
             node_idx = next_idx;
             path.push(node_idx);
         }
-        self.nodes[node_idx].word_id = Some(word_id);
+        {
+            let node = &mut self.nodes[node_idx];
+            match node.word_id {
+                None => node.word_id = Some(word_id),
+                Some(existing) if existing == word_id => {}
+                Some(_) => {
+                    if !node.extra_word_ids.contains(&word_id) {
+                        node.extra_word_ids.push(word_id);
+                    }
+                }
+            }
+        }
 
         for &idx in path.iter().rev() {
             let current_node_freq = self.nodes[idx]
-                .word_id
-                .map_or(0, |id| self.metadata_store[id].frequency);
+                .all_word_ids()
+                .map(|id| self.metadata_store[id].frequency)
+                .max()
+                .unwrap_or(0);
 
             let max_child_freq = self.nodes[idx]
                 .children
@@ -148,7 +172,7 @@ impl Trie {
         }
         let node = &self.nodes[node_idx];
 
-        if let Some(id) = node.word_id {
+        for id in node.all_word_ids() {
             let freq = self.metadata_store[id].frequency;
             if freq > 0 {
                 if heap.len() < k {
@@ -206,5 +230,21 @@ mod tests {
     fn top_k_k_zero_returns_empty() {
         let t = trie_with_freqs(&[5]);
         assert!(t.get_top_k_suggestions("k", 0).is_empty());
+    }
+
+    #[test]
+    fn misclick_does_not_overwrite_confirmed_word() {
+        let mut t = Trie::new();
+        let good = t.get_or_create_metadata("साथी");
+        t.metadata_store[good].frequency = 50;
+        t.insert("sathi", good, 50);
+
+        let typo = t.get_or_create_metadata("साथि");
+        t.metadata_store[typo].frequency = 1;
+        t.insert("sathi", typo, 1);
+
+        let sugs = t.get_top_k_suggestions("sathi", 2);
+        assert!(sugs.iter().any(|&(id, _)| id == good));
+        assert!(sugs.iter().any(|&(id, _)| id == typo));
     }
 }

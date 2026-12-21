@@ -4,6 +4,9 @@ use crate::core::trie::Trie;
 use crate::core::types::TransliterationModel;
 use crate::fuzzy::symspell::SymSpell;
 
+const STATE_MAGIC: &[u8; 8] = b"AKUDICT\x01";
+const STATE_VERSION: u32 = 2;
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializableState {
     pub trie: Trie,
@@ -33,40 +36,59 @@ impl SerializableState {
         engine.clear_suggestion_cache();
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        Ok(bincode::serialize(self)?)
+        let mut out = Vec::with_capacity(12 + 256);
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        bincode::serialize_into(&mut out, self)?;
+        Ok(out)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
-        Ok(bincode::deserialize(bytes)?)
+        if bytes.starts_with(STATE_MAGIC) {
+            if bytes.len() < STATE_MAGIC.len() + 4 {
+                return Err("truncated user dictionary header".into());
+            }
+            let ver = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            if ver > STATE_VERSION {
+                return Err(format!("unsupported user dictionary version: {ver}").into());
+            }
+            Ok(bincode::deserialize(&bytes[STATE_MAGIC.len() + 4..])?)
+        } else {
+            // Legacy unheadered v1 format (backwards compatible load).
+            Ok(bincode::deserialize(bytes)?)
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_fs {
     use super::*;
-    use std::fs::{self, File};
-    use std::io::{BufReader, BufWriter, Error};
+    use std::fs;
+    use std::io::Error;
     use std::path::Path;
     use tempfile::NamedTempFile;
 
-    pub fn save_to_disk(engine: &ImeEngine, path: &Path) -> Result<(), Error> {
+    pub fn save_state_to_disk(state: &SerializableState, path: &Path) -> Result<(), Error> {
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent_dir)?;
 
-        let state = SerializableState::from_engine(engine);
-
-        let temp_file = NamedTempFile::new_in(parent_dir)?;
-        let writer = BufWriter::new(&temp_file);
-
-        bincode::serialize_into(writer, &state).map_err(std::io::Error::other)?;
-
+        let bytes = state
+            .to_bytes()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut temp_file = NamedTempFile::new_in(parent_dir)?;
+        std::io::Write::write_all(&mut temp_file, &bytes)?;
+        temp_file.as_file().sync_all()?;
         temp_file.persist(path)?;
         Ok(())
     }
 
+    pub fn save_to_disk(engine: &ImeEngine, path: &Path) -> Result<(), Error> {
+        let state = SerializableState::from_engine(engine);
+        save_state_to_disk(&state, path)
+    }
+
     pub fn load_from_disk(path: &Path) -> Result<ImeEngine, Box<dyn std::error::Error>> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let state: SerializableState = bincode::deserialize_from(reader)?;
+        let bytes = fs::read(path)?;
+        let state = SerializableState::from_bytes(&bytes)?;
 
         let mut engine = ImeEngine::new();
         state.apply_to_engine(&mut engine);
@@ -76,4 +98,4 @@ mod native_fs {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_fs::{load_from_disk, save_to_disk};
+pub use native_fs::{load_from_disk, save_state_to_disk, save_to_disk};

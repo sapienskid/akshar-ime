@@ -225,6 +225,28 @@ impl Lexicon {
         out
     }
 
+    /// Stream only words whose max level is at least `min_level` without
+    /// allocating a 700k-entry Vec on startup.
+    pub fn for_each_at_least(&self, min_level: u8, mut f: impl FnMut(&str, Levels)) {
+        use fst::Streamer;
+        let mut buf = String::with_capacity(32);
+        let mut stream = self.map.stream();
+        while let Some((k, v)) = stream.next() {
+            let lv = self.palette_levels(v);
+            let max_lvl = lv.iter().copied().max().unwrap_or(0);
+            if max_lvl < min_level {
+                continue;
+            }
+            buf.clear();
+            for &b in k {
+                if let Some(ch) = char::from_u32(u32::from(b) + 0x0880) {
+                    buf.push(ch);
+                }
+            }
+            f(&buf, lv);
+        }
+    }
+
     // --- Walking the automaton (lattice x dictionary intersection) ---
 
     fn fst(&self) -> &Fst<Vec<u8>> {
@@ -275,6 +297,27 @@ pub fn pick(levels: Levels, lang: Option<usize>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn for_each_at_least_matches_entries() {
+        let lex = Lexicon::build(
+            vec!["nep".into()],
+            vec![
+                ("नेपाल".to_string(), [100, 0, 0, 0, 0, 0, 0, 0]),
+                ("नमस्ते".to_string(), [12, 0, 0, 0, 0, 0, 0, 0]),
+                ("थोरै".to_string(), [5, 0, 0, 0, 0, 0, 0, 0]),
+            ],
+        )
+        .unwrap();
+        let expected: Vec<(String, Levels)> = lex
+            .entries()
+            .into_iter()
+            .filter(|(_, lv)| lv.iter().copied().max().unwrap_or(0) >= 12)
+            .collect();
+        let mut got = Vec::new();
+        lex.for_each_at_least(12, |w, lv| got.push((w.to_string(), lv)));
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn quantisation_is_monotone_and_round_trips_within_a_step() {

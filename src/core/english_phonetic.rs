@@ -35,6 +35,12 @@ pub(crate) fn is_english_le_stem(stem: &str) -> bool {
         || stem.ends_with("ai")
         || stem.ends_with("ea")
         || stem.ends_with("oi")
+        || stem.ends_with("mobi")
+        || stem.ends_with("profi")
+        || stem.ends_with("smi")
+        || stem.ends_with("conso")
+        || stem.ends_with("modu")
+        || stem.ends_with("schedu")
 }
 
 /// Transduces an arbitrary English word into Devanagari transliteration candidates.
@@ -216,13 +222,64 @@ fn transduce_stem(word: &str) -> Vec<String> {
         if word == suf {
             return dev_sufs.iter().map(|s| s.to_string()).collect();
         }
-        if word.ends_with(suf) && word.len() > suf.len() {
-            let base = &word[..word.len() - suf.len()];
+        let min_base = if suf.len() <= 3 { 3 } else { 2 };
+        if word.ends_with(suf) && word.len() >= suf.len() + min_base {
+            let mut base = &word[..word.len() - suf.len()];
+            // Collapse boundary geminate consonants (e.g. "cot"+"ton", "les"+"son").
+            if let (Some(bl), Some(sf)) = (base.bytes().last(), suf.bytes().next()) {
+                if bl == sf
+                    && matches!(
+                        bl,
+                        b'b' | b'c'
+                            | b'd'
+                            | b'f'
+                            | b'g'
+                            | b'l'
+                            | b'm'
+                            | b'n'
+                            | b'p'
+                            | b'r'
+                            | b's'
+                            | b't'
+                    )
+                    && base.len() >= 2
+                {
+                    base = &base[..base.len() - 1];
+                }
+            }
             let base_cands = transduce_base(base);
+            let suf_starts_stop_sib = suf
+                .bytes()
+                .next()
+                .is_some_and(|b| matches!(b, b'x' | b't' | b'p' | b'k' | b'c' | b'g' | b's'));
             let mut out = Vec::new();
             for b in &base_cands {
+                let b_adj = if suf_starts_stop_sib && base.ends_with('o') && base.len() <= 3 {
+                    b.strip_suffix('\u{094B}').unwrap_or(b.as_str())
+                } else {
+                    b.as_str()
+                };
                 for ds in dev_sufs {
-                    out.push(format!("{}{}", b, ds));
+                    // Convert bare leading independent vowel in suffix (e.g. "एबल", "िबल")
+                    // into its matra when attaching to a consonant-final base.
+                    let joined = if let Some(last_ch) = b_adj.chars().last() {
+                        if ('\u{0915}'..='\u{0939}').contains(&last_ch) {
+                            if let Some(rest) = ds.strip_prefix('ए') {
+                                format!("{b_adj}\u{0947}{rest}")
+                            } else if let Some(rest) = ds.strip_prefix('इ') {
+                                format!("{b_adj}\u{093F}{rest}")
+                            } else if let Some(rest) = ds.strip_prefix('ओ') {
+                                format!("{b_adj}\u{094B}{rest}")
+                            } else {
+                                format!("{b_adj}{ds}")
+                            }
+                        } else {
+                            format!("{b_adj}{ds}")
+                        }
+                    } else {
+                        format!("{b_adj}{ds}")
+                    };
+                    out.push(joined);
                 }
             }
             if !out.is_empty() {
@@ -339,322 +396,325 @@ fn transduce_base(word: &str) -> Vec<String> {
     // 2. Sequential phonemic parse
     let mut tokens: Vec<&'static str> = Vec::with_capacity(8);
     let mut i = 0;
+    let mut after_consonant = false;
+    let push_vowel = |tokens: &mut Vec<&'static str>,
+                      matra: &'static str,
+                      indep: &'static str,
+                      after_c: &mut bool| {
+        tokens.push(if *after_c { matra } else { indep });
+        *after_c = false;
+    };
 
     while i < n {
         let rem: String = chars[i..].iter().collect();
 
         // Multi-letter clusters
+        if rem.starts_with("ough") {
+            if i + 4 == n {
+                push_vowel(&mut tokens, "ो", "ओ", &mut after_consonant);
+            } else {
+                push_vowel(&mut tokens, "ौ", "औ", &mut after_consonant);
+            }
+            i += 4;
+            continue;
+        }
         if rem.starts_with("ight") {
-            tokens.push("ाइट");
+            push_vowel(&mut tokens, "ाइट", "आइट", &mut after_consonant);
+            after_consonant = true;
             i += 4;
             continue;
         }
         if rem.starts_with("igh") {
-            tokens.push("ाइ");
+            push_vowel(&mut tokens, "ाइ", "आइ", &mut after_consonant);
             i += 3;
             continue;
         }
         if rem.starts_with("ire") && (i + 3 == n || !chars[i + 3].is_ascii_alphabetic()) {
-            tokens.push("ायर");
+            push_vowel(&mut tokens, "ायर", "आयर", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("ore") && (i + 3 == n || !chars[i + 3].is_ascii_alphabetic()) {
-            tokens.push("ोर");
+            push_vowel(&mut tokens, "ोर", "ओर", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("are") && (i + 3 == n || !chars[i + 3].is_ascii_alphabetic()) {
-            tokens.push("ेयर");
+            push_vowel(&mut tokens, "ेयर", "एयर", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("ure") && (i + 3 == n || !chars[i + 3].is_ascii_alphabetic()) {
-            tokens.push("्योर");
+            push_vowel(&mut tokens, "्योर", "योर", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("ound") && i + 4 == n {
-            tokens.push("ाउन्ड");
+            push_vowel(&mut tokens, "ाउन्ड", "आउन्ड", &mut after_consonant);
+            after_consonant = true;
             i += 4;
             continue;
         }
         if rem.starts_with("ind") && i + 3 == n {
-            tokens.push("ाइन्ड");
+            push_vowel(&mut tokens, "ाइन्ड", "आइन्ड", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("old") && i + 3 == n {
-            tokens.push("ोल्ड");
+            push_vowel(&mut tokens, "ोल्ड", "ओल्ड", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("oard") && i + 4 == n {
-            tokens.push("ोर्ड");
+            push_vowel(&mut tokens, "ोर्ड", "ओर्ड", &mut after_consonant);
+            after_consonant = true;
             i += 4;
             continue;
         }
         if rem.starts_with("uit") && i + 3 == n {
-            tokens.push("ुट");
+            push_vowel(&mut tokens, "ुट", "उट", &mut after_consonant);
+            after_consonant = true;
             i += 3;
             continue;
         }
 
-        // Consonant digraphs & onset clusters
+        // Silent-onset digraphs & consonant clusters
+        if rem.starts_with("wr") && i == 0 {
+            tokens.push("र");
+            after_consonant = true;
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("kn") && i == 0 {
+            tokens.push("न");
+            after_consonant = true;
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("tch") {
+            tokens.push("च");
+            after_consonant = true;
+            i += 3;
+            continue;
+        }
         if rem.starts_with("sch") {
             tokens.push("स्क");
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("chr") {
             tokens.push("क्र");
+            after_consonant = true;
             i += 3;
             continue;
         }
         if rem.starts_with("ch") {
             tokens.push("च");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sh") {
             tokens.push("श");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("th") {
             tokens.push("थ");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("ph") {
             tokens.push("फ");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("wh") {
             tokens.push("व्ह");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("qu") {
             tokens.push("क्व");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("ck") {
             tokens.push("क");
+            after_consonant = true;
             i += 2;
             continue;
         }
-        if rem.starts_with("sc") || rem.starts_with("sk") {
+        if rem.starts_with("sc") {
+            if i + 2 < n && matches!(chars[i + 2], 'e' | 'i' | 'y') {
+                tokens.push("स");
+            } else {
+                tokens.push("स्क");
+            }
+            after_consonant = true;
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("sk") {
             tokens.push("स्क");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("st") {
             tokens.push("स्ट");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sp") {
             tokens.push("स्प");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sl") {
             tokens.push("स्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sm") {
             tokens.push("स्म");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sn") {
             tokens.push("स्न");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("sw") {
             tokens.push("स्व");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("pr") {
             tokens.push("प्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("pl") {
             tokens.push("प्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("br") {
             tokens.push("ब्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("bl") {
             tokens.push("ब्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("tr") {
             tokens.push("ट्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("dr") {
             tokens.push("ड्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("cl") {
             tokens.push("क्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("cr") {
             tokens.push("क्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("fl") {
             tokens.push("फ्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("fr") {
             tokens.push("फ्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("gr") {
             tokens.push("ग्र");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("gl") {
             tokens.push("ग्ल");
+            after_consonant = true;
             i += 2;
             continue;
         }
 
         if rem.starts_with("nk") {
             tokens.push("ङ्क");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("ng") && (i + 2 == n || !chars[i + 2].is_ascii_alphabetic()) {
             tokens.push("ङ");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("mp") && (i + 2 == n || !chars[i + 2].is_ascii_alphabetic()) {
             tokens.push("म्प");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("nt") && (i + 2 == n || !chars[i + 2].is_ascii_alphabetic()) {
             tokens.push("न्ट");
+            after_consonant = true;
             i += 2;
             continue;
         }
         if rem.starts_with("nd") && (i + 2 == n || !chars[i + 2].is_ascii_alphabetic()) {
             tokens.push("न्ड");
+            after_consonant = true;
             i += 2;
             continue;
         }
 
-        // Vowel digraphs
-        if rem.starts_with("ee") || rem.starts_with("ea") {
-            tokens.push("ी");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ai") || rem.starts_with("ay") {
-            tokens.push("े");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("oo") {
-            tokens.push("ु");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("oa") {
-            tokens.push("ो");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ou") {
-            tokens.push("ाउ");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ow") {
-            if i + 2 < n && matches!(chars[i + 2], 'n' | 'l') {
-                tokens.push("ाउ");
-            } else {
-                tokens.push("ो");
-            }
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("oi") || rem.starts_with("oy") {
-            tokens.push("ोइ");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("au") || rem.starts_with("aw") {
-            tokens.push("अ");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ew") {
-            tokens.push("्यु");
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ey") {
-            if i + 2 == n {
-                tokens.push("ि");
-            } else {
-                tokens.push("े");
-            }
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ar") {
-            tokens.push(if i > 0 { "ार" } else { "आर" });
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("er") || rem.starts_with("ur") {
-            tokens.push(if i == 0 { "अर" } else { "र" });
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("ir") {
-            tokens.push(if i == 0 { "इर" } else { "र" });
-            i += 2;
-            continue;
-        }
-        if rem.starts_with("or") {
-            tokens.push(if i + 2 == n { "र" } else { "ोर" });
-            i += 2;
-            continue;
-        }
-
-        // Scottish/Irish surname prefix "mc" (mckay -> म्याक्काइ, mcpherson -> म्याकफर्सन)
-        if i == 0 && rem.starts_with("mc") && n > 2 && !is_vowel(chars[2]) {
-            tokens.push("म्याक");
-            i += 2;
-            continue;
-        }
-        // Collapse doubled English consonants before emission (sheppard -> शेपर्ड, torrance -> टोरेन्स)
+        // Collapse doubled English consonants BEFORE r-colored/vowel rules so
+        // "mirror", "harry", "current", "tomorrow" do not split double 'r'.
         if i + 1 < n
             && chars[i] == chars[i + 1]
             && matches!(
@@ -667,6 +727,150 @@ fn transduce_base(word: &str) -> Vec<String> {
             continue;
         }
 
+        // Vowel digraphs (always check after_consonant so word-initial & hiatus emit independent vowels).
+        if rem.starts_with("ee") || rem.starts_with("ea") {
+            push_vowel(&mut tokens, "ी", "ई", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ai") || rem.starts_with("ay") {
+            push_vowel(&mut tokens, "े", "ए", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("oo") {
+            push_vowel(&mut tokens, "ु", "उ", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("oa") {
+            push_vowel(&mut tokens, "ो", "ओ", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ou") {
+            push_vowel(&mut tokens, "ाउ", "आउ", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ow") {
+            if i + 2 < n && matches!(chars[i + 2], 'n' | 'l') {
+                push_vowel(&mut tokens, "ाउ", "आउ", &mut after_consonant);
+            } else {
+                push_vowel(&mut tokens, "ो", "ओ", &mut after_consonant);
+            }
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("oi") || rem.starts_with("oy") {
+            push_vowel(&mut tokens, "ोइ", "ओइ", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("au") || rem.starts_with("aw") {
+            if after_consonant {
+                // retains inherent vowel 'a' (fault -> फल्ट)
+                after_consonant = false;
+            } else {
+                tokens.push("अ");
+            }
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ew") {
+            push_vowel(&mut tokens, "्यु", "यु", &mut after_consonant);
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ey") {
+            if i + 2 == n {
+                push_vowel(&mut tokens, "ि", "इ", &mut after_consonant);
+            } else {
+                push_vowel(&mut tokens, "े", "ए", &mut after_consonant);
+            }
+            i += 2;
+            continue;
+        }
+        // R-colored vowels: avoid swallowing double-r ("rr") or pre-consonantal repha.
+        let r_followed_by_r = i + 2 < n && chars[i + 2] == 'r';
+        let r_followed_by_cons = i + 2 < n && !is_vowel(chars[i + 2]);
+        if rem.starts_with("ar") && !r_followed_by_r {
+            if after_consonant {
+                tokens.push(if r_followed_by_cons {
+                    "ार्"
+                } else {
+                    "ार"
+                });
+            } else {
+                tokens.push(if r_followed_by_cons {
+                    "आर्"
+                } else {
+                    "आर"
+                });
+            }
+            after_consonant = !r_followed_by_cons;
+            i += 2;
+            continue;
+        }
+        if (rem.starts_with("er") || rem.starts_with("ur")) && !r_followed_by_r {
+            if after_consonant {
+                tokens.push(if r_followed_by_cons { "र्" } else { "र" });
+            } else {
+                tokens.push(if r_followed_by_cons {
+                    "अर्"
+                } else {
+                    "अर"
+                });
+            }
+            after_consonant = !r_followed_by_cons;
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("ir") && !r_followed_by_r {
+            if after_consonant {
+                tokens.push(if r_followed_by_cons { "र्" } else { "र" });
+            } else {
+                tokens.push(if r_followed_by_cons {
+                    "इर्"
+                } else {
+                    "इर"
+                });
+            }
+            after_consonant = !r_followed_by_cons;
+            i += 2;
+            continue;
+        }
+        if rem.starts_with("or") && !r_followed_by_r {
+            if i + 2 == n {
+                tokens.push(if after_consonant { "र" } else { "अर" });
+                after_consonant = true;
+            } else if after_consonant {
+                tokens.push(if r_followed_by_cons {
+                    "ोर्"
+                } else {
+                    "ोर"
+                });
+                after_consonant = !r_followed_by_cons;
+            } else {
+                tokens.push(if r_followed_by_cons {
+                    "ओर्"
+                } else {
+                    "ओर"
+                });
+                after_consonant = !r_followed_by_cons;
+            }
+            i += 2;
+            continue;
+        }
+
+        // Scottish/Irish surname prefix "mc" (mckay -> म्याक्काइ, mcpherson -> म्याकफर्सन)
+        if i == 0 && rem.starts_with("mc") && n > 2 && !is_vowel(chars[2]) {
+            tokens.push("म्याक");
+            after_consonant = true;
+            i += 2;
+            continue;
+        }
+
         // Single consonants
         let c = chars[i];
         if c == 'c' {
@@ -675,6 +879,7 @@ fn transduce_base(word: &str) -> Vec<String> {
             } else {
                 tokens.push("क");
             }
+            after_consonant = true;
             i += 1;
             continue;
         }
@@ -684,116 +889,76 @@ fn transduce_base(word: &str) -> Vec<String> {
             } else {
                 tokens.push("ग");
             }
+            after_consonant = true;
             i += 1;
             continue;
         }
         if c == 'x' {
             tokens.push("क्स");
+            after_consonant = true;
             i += 1;
             continue;
         }
         if c == 'v' {
             tokens.push("भ");
+            after_consonant = true;
             i += 1;
             continue;
         }
         if c == 'w' {
             tokens.push("व");
+            after_consonant = true;
             i += 1;
             continue;
         }
         if c == 'y' {
             if i > 0 && i + 1 < n && !is_vowel(chars[i - 1]) && !is_vowel(chars[i + 1]) {
-                tokens.push("ि");
+                push_vowel(&mut tokens, "ि", "इ", &mut after_consonant);
             } else if i + 1 == n {
-                tokens.push("ी");
+                push_vowel(&mut tokens, "ी", "ई", &mut after_consonant);
             } else {
                 tokens.push("य");
+                after_consonant = true;
             }
             i += 1;
             continue;
         }
-        if c == 't' {
-            tokens.push("ट");
-            i += 1;
-            continue;
-        }
-        if c == 'd' {
-            tokens.push("ड");
-            i += 1;
-            continue;
-        }
-        if c == 'b' {
-            tokens.push("ब");
-            i += 1;
-            continue;
-        }
-        if c == 'p' {
-            tokens.push("प");
-            i += 1;
-            continue;
-        }
-        if c == 'k' {
-            tokens.push("क");
-            i += 1;
-            continue;
-        }
-        if c == 'f' {
-            tokens.push("फ");
-            i += 1;
-            continue;
-        }
-        if c == 'h' {
-            tokens.push("ह");
-            i += 1;
-            continue;
-        }
-        if c == 'j' {
-            tokens.push("ज");
-            i += 1;
-            continue;
-        }
-        if c == 'l' {
-            tokens.push("ल");
-            i += 1;
-            continue;
-        }
-        if c == 'm' {
-            tokens.push("म");
-            i += 1;
-            continue;
-        }
-        if c == 'n' {
-            tokens.push("न");
-            i += 1;
-            continue;
-        }
-        if c == 'r' {
-            tokens.push("र");
-            i += 1;
-            continue;
-        }
-        if c == 's' {
-            tokens.push("स");
-            i += 1;
-            continue;
-        }
-        if c == 'z' {
-            tokens.push("ज");
+        if matches!(
+            c,
+            't' | 'd' | 'b' | 'p' | 'k' | 'f' | 'h' | 'j' | 'l' | 'm' | 'n' | 'r' | 's' | 'z'
+        ) {
+            if c == 'r' && i + 1 < n && !is_vowel(chars[i + 1]) && after_consonant {
+                tokens.push("र्");
+                after_consonant = false;
+            } else if let Some(dev) = map_coda(c).or(match c {
+                'h' => Some("ह"),
+                'j' => Some("ज"),
+                _ => None,
+            }) {
+                tokens.push(dev);
+                after_consonant = true;
+            }
             i += 1;
             continue;
         }
 
-        // Single vowels
+        // Single vowels (always honor after_consonant to prevent illegal stacked matras)
         if c == 'a' {
-            if i == 0 {
-                tokens.push("ए");
+            if !after_consonant {
+                if i == 0 {
+                    tokens.push("ए");
+                } else if i > 0 && chars[i - 1] == 'i' {
+                    tokens.push("या");
+                } else {
+                    tokens.push("आ");
+                }
             } else if i + 2 < n && !is_vowel(chars[i + 1]) && matches!(chars[i + 2], 'e' | 'i') {
-                // Open syllable 'a' before single consonant + e/i (baker -> बेकर, mason -> मेसन, stadium)
+                // Open syllable 'a' before single consonant + e/i (baker -> बेकर, mason -> मेसन)
                 tokens.push("े");
             } else {
                 tokens.push("ा");
             }
+            after_consonant = false;
             i += 1;
             continue;
         }
@@ -801,45 +966,49 @@ fn transduce_base(word: &str) -> Vec<String> {
             if i == 0 {
                 tokens.push("इ");
             } else if i + 1 < n {
-                tokens.push("े");
+                push_vowel(&mut tokens, "े", "ए", &mut after_consonant);
             }
             // Silent final 'e' skipped
+            after_consonant = false;
             i += 1;
             continue;
         }
         if c == 'i' {
-            if i == 0 {
-                tokens.push("इ");
-            } else {
-                tokens.push("ि");
-            }
+            push_vowel(&mut tokens, "ि", "इ", &mut after_consonant);
             i += 1;
             continue;
         }
         if c == 'o' {
-            if i == 0 {
-                tokens.push("अ");
+            if !after_consonant {
+                if i > 0 && chars[i - 1] == 'i' {
+                    tokens.push("यो");
+                } else {
+                    tokens.push("ओ");
+                }
             } else if i + 1 < n
                 && matches!(chars[i + 1], 'x' | 't' | 'p' | 'k' | 'c' | 'g' | 's' | 'r')
             {
-                // Short 'o' before coda stops/sibilants/r (fox, top, forest, hospital, cost) retains inherent vowel
+                // Short 'o' before coda stops/sibilants/r retains inherent vowel
             } else {
                 tokens.push("ो");
             }
+            after_consonant = false;
             i += 1;
             continue;
         }
         if c == 'u' {
             if i == 0 {
                 tokens.push("यु");
-            } else if i + 1 < n
+            } else if after_consonant
+                && i + 1 < n
                 && matches!(chars[i + 1], 't' | 'p' | 'b' | 'n' | 'm' | 's' | 'g')
                 && (i + 2 == n || !is_vowel(chars[i + 2]))
             {
                 // Closed short 'u' (coconut -> कोकोनट, club, sun, cup) retains inherent vowel
             } else {
-                tokens.push("ु");
+                push_vowel(&mut tokens, "ु", "उ", &mut after_consonant);
             }
+            after_consonant = false;
             i += 1;
             continue;
         }
@@ -853,10 +1022,14 @@ fn transduce_base(word: &str) -> Vec<String> {
         out.push(cand);
     }
     // Also offer long-ū variant when word contains "oo" (poole, newton, luna)
-    if word.contains("oo") && tokens.contains(&"ु") {
+    if word.contains("oo") && (tokens.contains(&"ु") || tokens.contains(&"उ")) {
         let alt: String = tokens
             .iter()
-            .map(|&t| if t == "ु" { "ू" } else { t })
+            .map(|&t| match t {
+                "ु" => "ू",
+                "उ" => "ऊ",
+                other => other,
+            })
             .collect();
         if !alt.is_empty() && !out.contains(&alt) {
             out.push(alt);
@@ -883,6 +1056,13 @@ fn map_onset(s: &str) -> Option<&'static str> {
         "st" => Some("स्ट"),
         "sp" => Some("स्प"),
         "sk" | "sc" | "sch" => Some("स्क"),
+        "sl" => Some("स्ल"),
+        "sm" => Some("स्म"),
+        "sn" => Some("स्न"),
+        "sw" => Some("स्व"),
+        "wh" => Some("व्ह"),
+        "wr" => Some("र"),
+        "kn" => Some("न"),
         "pr" => Some("प्र"),
         "pl" => Some("प्ल"),
         "dr" => Some("ड्र"),

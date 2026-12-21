@@ -175,6 +175,13 @@ impl PartialOrd for SearchState {
 
 /// Expand the user query into weighted normalized variants via transducer search.
 pub fn expand_query_variants(input: &str, max_variants: usize) -> Vec<RomanVariant> {
+    let owned_lower;
+    let input = if input.bytes().any(|b| b.is_ascii_uppercase()) {
+        owned_lower = input.to_ascii_lowercase();
+        owned_lower.as_str()
+    } else {
+        input
+    };
     let max_variants = max_variants.max(1);
     // Fast path: avoid heap when input has no multi-char trigger.
     // Single-char expansions (a->aa) are noisy and emissions already absorb
@@ -220,7 +227,7 @@ pub fn expand_query_variants(input: &str, max_variants: usize) -> Vec<RomanVaria
 
         let state_key = (state.input_idx, state.output.clone());
         if let Some(&best) = best_cost_by_state.get(&state_key) {
-            if state.cost > best {
+            if state.cost >= best {
                 continue;
             }
         }

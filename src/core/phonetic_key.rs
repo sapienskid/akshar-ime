@@ -256,13 +256,34 @@ fn project_index_keys(word: &str, max_lvl: u8) -> Vec<String> {
         if k.len() >= 4 {
             keys.push(k);
         }
+        if max_lvl >= 96 && has_chandrabindu {
+            let ck = project_devanagari_opts(word, true, true, false, false);
+            if ck.len() >= 4 {
+                keys.push(ck);
+            }
+        }
+        if max_lvl >= 110
+            && (word.contains('फ')
+                || word.contains('भ')
+                || word.contains('व')
+                || word.contains('छ'))
+        {
+            let ck = project_devanagari_opts(word, true, has_chandrabindu, false, true);
+            if ck.len() >= 4 {
+                keys.push(ck);
+            }
+        }
     }
     if max_lvl >= 96 && has_chandrabindu {
         let k = project_devanagari_opts(word, false, true, false, false);
         if k.len() >= 4 {
             keys.push(k);
         }
-        if max_lvl >= 110 && (word.contains('फ') || word.contains('भ') || word.contains('व'))
+        if max_lvl >= 110
+            && (word.contains('फ')
+                || word.contains('भ')
+                || word.contains('व')
+                || word.contains('छ'))
         {
             let ck = project_devanagari_opts(word, false, true, false, true);
             if ck.len() >= 4 {
@@ -477,6 +498,71 @@ impl PhoneticKeyIndex {
         Self { map: exact }
     }
 
+    /// Build directly from a [`Lexicon`] stream without allocating a 700k-entry Vec.
+    pub fn build_from_lexicon(lex: &crate::core::lexicon::Lexicon, min_level: u8) -> Self {
+        #[inline]
+        fn insert_bounded(bucket: &mut Vec<(String, u8)>, w: &str, lvl: u8) {
+            const CAP: usize = 16;
+            if let Some(existing) = bucket.iter_mut().find(|(ew, _)| ew == w) {
+                if lvl > existing.1 {
+                    existing.1 = lvl;
+                }
+                return;
+            }
+            if bucket.len() < CAP {
+                bucket.push((w.to_string(), lvl));
+                return;
+            }
+            if let Some((min_idx, &(_, min_lvl))) =
+                bucket.iter().enumerate().min_by_key(|&(_, x)| x.1)
+            {
+                if lvl > min_lvl {
+                    bucket[min_idx] = (w.to_string(), lvl);
+                }
+            }
+        }
+
+        let mut map: rustc_hash::FxHashMap<String, Vec<(String, u8)>> =
+            rustc_hash::FxHashMap::default();
+        let mut seen_word_keys: Vec<String> = Vec::with_capacity(8);
+        let skip_multi = crate::core::ablation::no_multi_key();
+        lex.for_each_at_least(min_level, |w, lv| {
+            let max_lvl = lv.iter().copied().max().unwrap_or(0);
+            seen_word_keys.clear();
+            let k = devanagari_to_collapsed_key(w);
+            if !k.is_empty() {
+                seen_word_keys.push(k.clone());
+                insert_bounded(map.entry(k).or_default(), w, max_lvl);
+            }
+            if !skip_multi {
+                for mk in project_index_keys(w, max_lvl) {
+                    let mk_collapsed = collapse_key(&mk);
+                    if !mk_collapsed.is_empty()
+                        && !seen_word_keys.iter().any(|s| s == &mk_collapsed)
+                    {
+                        seen_word_keys.push(mk_collapsed.clone());
+                        insert_bounded(map.entry(mk_collapsed).or_default(), w, max_lvl);
+                    }
+                }
+            }
+        });
+
+        let mut exact: rustc_hash::FxHashMap<String, PhoneticBucket> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
+        for (k, mut entries) in map {
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut words = Vec::with_capacity(entries.len());
+            let mut levels = Vec::with_capacity(entries.len());
+            for (w, lvl) in entries {
+                words.push(w);
+                levels.push(lvl);
+            }
+            exact.insert(k, PhoneticBucket { words, levels });
+        }
+
+        Self { map: exact }
+    }
+
     /// Lookup by collapsed canonical key — exact match only.
     pub fn lookup(&self, roman_query: &str) -> &[String] {
         let key = collapse_key(roman_query);
@@ -528,8 +614,8 @@ impl PhoneticKeyIndex {
         }
 
         // 2. Single-char insertions of common phonetic characters into query key
-        //    (e.g. 'sati' -> 'sathi' via 'h', 'nmaste' -> 'namaste' via 'a')
-        const INSERT_BYTES: [u8; 6] = [b'a', b'h', b'i', b'u', b'e', b'o'];
+        //    (e.g. 'sati' -> 'sathi' via 'h', 'nmaste' -> 'namaste' via 'a', 'pachayat' -> 'panchayat' via 'n')
+        const INSERT_BYTES: [u8; 7] = [b'a', b'h', b'i', b'u', b'e', b'o', b'n'];
         if kb.len() >= 2 && kb.len() <= 12 {
             for ins_pos in 0..=kb.len() {
                 for &b in &INSERT_BYTES {
@@ -546,6 +632,7 @@ impl PhoneticKeyIndex {
             }
         }
 
+        results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         results.into_iter().map(|(w, _)| w)
     }
 
@@ -570,7 +657,16 @@ pub const ROMAN_MORPH_SUFFIXES: &[(&str, &str)] = &[
     ("dekhi", "देखि"),
     ("thiyo", "थियो"),
     ("thin", "थिन्"),
-    // 3-char Devanagari
+    // 3-char Devanagari (including chained plural suffixes)
+    ("harudekhi", "हरूदेखि"),
+    ("harusanga", "हरूसँग"),
+    ("harubata", "हरूबाट"),
+    ("harulai", "हरूलाई"),
+    ("haruko", "हरूको"),
+    ("haruka", "हरूका"),
+    ("haruki", "हरूकी"),
+    ("haruma", "हरूमा"),
+    ("harule", "हरूले"),
     ("bata", "बाट"),
     ("eka", "एका"),
     ("eki", "एकी"),
@@ -617,6 +713,13 @@ pub fn attach_devanagari_suffix(base_word: &str, suffix: &str) -> String {
             if is_consonant(last_char) {
                 let rest_suffix = &suffix['ए'.len_utf8()..];
                 return format!("{}\u{0947}{}", base_word, rest_suffix);
+            }
+            if last_char == '\u{094D}' {
+                let trimmed = &base_word[..base_word.len() - '\u{094D}'.len_utf8()];
+                if trimmed.chars().last().is_some_and(is_consonant) {
+                    let rest_suffix = &suffix['ए'.len_utf8()..];
+                    return format!("{}\u{0947}{}", trimmed, rest_suffix);
+                }
             }
         }
     }

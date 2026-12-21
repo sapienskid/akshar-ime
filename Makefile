@@ -9,7 +9,7 @@ C_ENGINE_NAME := devanagari-smart
 TARGET_DIR    := target/release
 
 # Compiler and Linker Flags (discovered via pkg-config for portability)
-CFLAGS   := $(shell pkg-config --cflags ibus-1.0 jansson 2>/dev/null) -fPIC -O2
+CFLAGS   := $(shell pkg-config --cflags ibus-1.0 jansson 2>/dev/null) -fPIC -O2 -Wall -Wextra -Werror
 LDFLAGS  := $(shell pkg-config --libs ibus-1.0 jansson 2>/dev/null)
 
 # System Installation Paths
@@ -98,7 +98,6 @@ install: release  ## Install engine and unified Devanagari model to system direc
 restart-ibus:  ## Restart user IBus daemon (run WITHOUT sudo).
 	@echo "Restarting IBus..."
 	@-timeout 5 ibus restart 2>/dev/null || true
-	@rm -f ~/.cache/ibus/bus/* 2>/dev/null || true
 	@echo "Done. If the engine does not appear in keyboard settings, log out and back in."
 
 uninstall:  ## Remove Akshar IME from system directories.
@@ -137,7 +136,7 @@ train-wasm:  ## Train the WASM container the browser build serves -> data/akshar
 calibrate:  ## Calibrate heuristic/learned blend weights on validation set.
 	@cargo run --release --bin calibrate_blend -- --model data/akshar.model --out data/akshar.model
 
-promote:  ## Prune model to fit 25MB container budget.
+promote:  ## Prune model to fit 15MB container budget.
 	@cargo run --release --bin prune_lm -- --model data/akshar.model \
 		--trigram-threshold $(DESKTOP_TRIGRAM_THRESHOLD) --out data/akshar.model.tmp
 	@mv data/akshar.model.tmp data/akshar.model

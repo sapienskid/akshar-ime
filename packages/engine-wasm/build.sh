@@ -9,11 +9,18 @@ cd "$DIR"
 echo ">> Building WASM (release, wasm feature)..."
 cargo build --target wasm32-unknown-unknown --features wasm --release
 
-WB="$HOME/.cargo/bin/wasm-bindgen"
-if [ ! -x "$WB" ]; then
-  echo "wasm-bindgen not found. Installing..."
-  cargo install wasm-bindgen-cli --version 0.2.100 --locked
-  WB="$HOME/.cargo/bin/wasm-bindgen"
+EXPECTED_WB="0.2.100"
+WB=""
+for cand in "$(command -v wasm-bindgen || true)" "${CARGO_HOME:-$HOME/.cargo}/bin/wasm-bindgen"; do
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" --version 2>/dev/null | grep -q " $EXPECTED_WB$"; then
+    WB="$cand"
+    break
+  fi
+done
+if [ -z "$WB" ]; then
+  echo "wasm-bindgen $EXPECTED_WB not found (installed version may differ). Installing..."
+  cargo install wasm-bindgen-cli --version "$EXPECTED_WB" --locked
+  WB="${CARGO_HOME:-$HOME/.cargo}/bin/wasm-bindgen"
 fi
 
 echo ">> Generating JS bindings..."
