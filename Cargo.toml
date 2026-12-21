@@ -69,6 +69,10 @@ path = "src/bin/evaluate/eval_session.rs"
 name = "eval_stratified"
 path = "src/bin/evaluate/eval_stratified.rs"
 
+[[bin]]
+name = "eval_neural"
+path = "src/bin/evaluate/eval_neural.rs"
+
 # ------------------------------------------------------------------------------
 # Data Construction & Utility Binaries (src/bin/build/)
 # ------------------------------------------------------------------------------

@@ -180,6 +180,8 @@ pub struct ImeEngine {
     pub sparse_scale: f64,
     /// Previous word for corpus-bigram context (`set_context_word`).
     /// Ephemeral session state: never persisted, never learned.
+    /// Optional INT8 pure-Rust Char-Transformer transliterator (`akshar_neural.bin`).
+    neural: Option<crate::core::neural::NeuralTranslit>,
     prev_word: Option<String>,
     suggestion_cache: RefCell<FxHashMap<String, Vec<(String, u64)>>>,
 }
@@ -401,12 +403,22 @@ impl ImeEngine {
         {
             let unified_path = data_path("akshar.model");
             if unified_path.exists() {
-                if let Ok(unified) = crate::core::unified::UnifiedModel::load(&unified_path) {
-                    return Self::from_unified(unified);
+                match crate::core::unified::UnifiedModel::load(&unified_path) {
+                    Ok(unified) => return Self::from_unified(unified),
+                    Err(e) => eprintln!(
+                        "[akshar] WARNING: failed to load {}: {e}; falling back to legacy/empty model",
+                        unified_path.display()
+                    ),
                 }
             }
         }
         let model = load_model_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if model.aksharas.is_empty() {
+            eprintln!(
+                "[akshar] WARNING: akshar.model not found (checked AKSHAR_DATA_DIR, data/, ~/.local/share/akshar-ime/, /usr/share/akshar-ime/). Engine is running empty."
+            );
+        }
         let decoder = ModelDecoder::with_config(
             model,
             DecoderConfig {
@@ -445,6 +457,7 @@ impl ImeEngine {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
+            neural: load_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -513,11 +526,7 @@ impl ImeEngine {
                 .unwrap_or(12);
             #[cfg(target_arch = "wasm32")]
             let min_lvl = 12u8;
-            let entries = lex.entries();
-            crate::core::phonetic_key::PhoneticKeyIndex::build(
-                entries.iter().map(|(w, lv)| (w.as_str(), lv.as_slice())),
-                min_lvl,
-            )
+            crate::core::phonetic_key::PhoneticKeyIndex::build_from_lexicon(lex, min_lvl)
         } else {
             crate::core::phonetic_key::PhoneticKeyIndex::default()
         };
@@ -553,6 +562,7 @@ impl ImeEngine {
             } else {
                 crate::core::reranker_weights::DEFAULT_SPARSE_SCALE
             },
+            neural: load_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -573,8 +583,24 @@ impl ImeEngine {
     pub fn from_file_or_new(path: &str) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut engine =
-                load_from_disk(std::path::Path::new(path)).unwrap_or_else(|_| Self::new());
+            let p = std::path::Path::new(path);
+            let mut engine = if p.exists() {
+                match load_from_disk(p) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let bak = p.with_extension("bin.bak");
+                        eprintln!(
+                            "[akshar] WARNING: failed to load user dictionary {}: {e}; backing up to {} and starting fresh",
+                            p.display(),
+                            bak.display()
+                        );
+                        let _ = std::fs::rename(p, &bak);
+                        Self::new()
+                    }
+                }
+            } else {
+                Self::new()
+            };
             engine.dictionary_path = Some(path.to_string());
             engine
         }
@@ -641,6 +667,7 @@ impl ImeEngine {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
+            neural: load_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -943,13 +970,97 @@ impl ImeEngine {
                 }
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             }
+            let mut ctx_winners: rustc_hash::FxHashMap<String, f64> =
+                rustc_hash::FxHashMap::default();
             if let Some(ref prev) = self.prev_word {
                 let s_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
-                let mut changed = false;
-                for (dev, s) in &mut ranked {
+                for (dev, s) in &ranked {
                     if s_top - *s <= 0.65 {
                         let bonus = crate::core::context::nepali_context_delta(prev, dev);
                         if bonus > 0.0 {
+                            ctx_winners.insert(dev.clone(), bonus);
+                        }
+                    }
+                }
+            }
+            let mut neural_ran = false;
+            if let Some(neural) = self
+                .neural
+                .as_ref()
+                .filter(|_| !crate::core::ablation::no_neural())
+            {
+                neural_ran = true;
+                let (beam, lex_alpha, wfst_beta) = neural_fusion_params();
+                let enc = neural.encode(roman);
+                let n_cands = neural.decode_beam_with_enc(&enc, beam, beam);
+                // Pool neural beam candidates with top WFST candidates, deduplicating.
+                let mut pool: Vec<(String, f64)> = Vec::with_capacity(n_cands.len() + 16);
+                let mut seen: rustc_hash::FxHashMap<String, usize> =
+                    rustc_hash::FxHashMap::default();
+                let wf_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
+                for (dev, s) in ranked.iter().take(16) {
+                    if !seen.contains_key(dev.as_str()) {
+                        seen.insert(dev.clone(), pool.len());
+                        pool.push((dev.clone(), *s - wf_top));
+                    }
+                }
+                let mut n_scores: rustc_hash::FxHashMap<String, f32> =
+                    rustc_hash::FxHashMap::default();
+                for (dev, lp) in n_cands {
+                    n_scores.insert(dev.clone(), lp);
+                    if !seen.contains_key(dev.as_str()) {
+                        seen.insert(dev.clone(), pool.len());
+                        pool.push((dev, -4.0)); // baseline WFST delta for neural-only hits
+                    }
+                }
+                // Score any pooled candidate not already scored by the neural beam.
+                let missing: Vec<&str> = pool
+                    .iter()
+                    .filter(|(d, _)| !n_scores.contains_key(d.as_str()))
+                    .map(|(d, _)| d.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    let scored = neural.score_candidates(&enc, &missing);
+                    for (d, sc) in missing.into_iter().zip(scored) {
+                        n_scores.insert(d.to_string(), sc);
+                    }
+                }
+                let mut fused: Vec<(String, f64)> = pool
+                    .into_iter()
+                    .map(|(dev, wf_delta)| {
+                        let nlp = n_scores.get(dev.as_str()).copied().unwrap_or(-50.0) as f64;
+                        let lf = (1.0 + counts.count(&dev)).ln();
+                        let s = nlp + lex_alpha * lf + wfst_beta * wf_delta;
+                        (dev, s)
+                    })
+                    .collect();
+                fused.sort_by(|a, b| b.1.total_cmp(&a.1));
+                // Append remaining WFST tail below fused top pool for deep recall@50.
+                let fused_set: rustc_hash::FxHashSet<String> =
+                    fused.iter().map(|(d, _)| d.clone()).collect();
+                let tail_base = fused.last().map(|(_, s)| *s).unwrap_or(0.0) - 1.0;
+                for (i, (dev, _)) in ranked.into_iter().enumerate() {
+                    if !fused_set.contains(&dev) {
+                        fused.push((dev, tail_base - (i as f64) * 1e-4));
+                    }
+                }
+                ranked = fused;
+            }
+            if !ctx_winners.is_empty() {
+                let s_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
+                let mut changed = false;
+                if neural_ran {
+                    // The neural model is context-free; preserve grammatical agreement
+                    // among candidates that were already close in the WFST reranker.
+                    for (dev, s) in &mut ranked {
+                        if let Some(&bonus) = ctx_winners.get(dev.as_str()) {
+                            *s = s_top + bonus;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for (dev, s) in &mut ranked {
+                        if let Some(&bonus) = ctx_winners.get(dev.as_str()) {
                             *s += bonus;
                             changed = true;
                         }
@@ -1315,6 +1426,16 @@ impl ImeEngine {
         self.suggestion_cache.borrow_mut().clear();
     }
 
+    /// Attach an optional INT8 neural transliterator sidecar (`akshar_neural.bin`).
+    pub fn set_neural(&mut self, neural: Option<crate::core::neural::NeuralTranslit>) {
+        self.neural = neural;
+        self.suggestion_cache.borrow_mut().clear();
+    }
+
+    pub fn has_neural(&self) -> bool {
+        self.neural.is_some()
+    }
+
     /// Set the preceding-word context without learning the word.
     ///
     /// `user_confirms` both sets the context *and* teaches the word to the
@@ -1348,9 +1469,10 @@ impl ImeEngine {
         if roman.is_empty() || devanagari.is_empty() {
             return;
         }
+        let roman_lower = roman.to_ascii_lowercase();
         self.suggestion_cache.borrow_mut().clear();
         let confirmation = WordConfirmation {
-            roman: roman.to_string(),
+            roman: roman_lower,
             devanagari: devanagari.to_string(),
         };
         self.learning_engine.learn(
@@ -1360,6 +1482,9 @@ impl ImeEngine {
             &mut self.transliteration_model,
             &confirmation,
         );
+        if devanagari.ends_with(['।', '?', '!', '.']) {
+            self.prev_word = None;
+        }
     }
 
     /// Clear learned state in place, keeping model + reranker + vocab intact.
@@ -1445,6 +1570,11 @@ impl ImeEngine {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dictionary_path(&self) -> Option<&str> {
+        self.dictionary_path.as_deref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save_dictionary(&self) -> Result<(), std::io::Error> {
         if let Some(path) = &self.dictionary_path {
             save_to_disk(self, std::path::Path::new(path))
@@ -1489,6 +1619,58 @@ fn data_path(file: &str) -> PathBuf {
 #[allow(dead_code)]
 fn data_path(_file: &str) -> PathBuf {
     PathBuf::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+    if crate::core::ablation::no_neural() {
+        return None;
+    }
+    let p = data_path("akshar_neural.bin");
+    if !p.exists() {
+        return None;
+    }
+    match crate::core::neural::NeuralTranslit::load(&p) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("[akshar] WARNING: failed to load {}: {e}", p.display());
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+    None
+}
+
+fn neural_fusion_params() -> (usize, f64, f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (4, 0.60, 1.20)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static P: std::sync::OnceLock<(usize, f64, f64)> = std::sync::OnceLock::new();
+        *P.get_or_init(|| {
+            let beam = std::env::var("AKSHAR_NEURAL_BEAM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| (1..=16).contains(&v))
+                .unwrap_or(4);
+            let lex_alpha = std::env::var("AKSHAR_NEURAL_LEX_ALPHA")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &f64| v.is_finite())
+                .unwrap_or(0.60);
+            let wfst_beta = std::env::var("AKSHAR_NEURAL_WFST_BETA")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &f64| v.is_finite())
+                .unwrap_or(1.20);
+            (beam, lex_alpha, wfst_beta)
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1629,6 +1811,7 @@ mod tests {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
+            neural: load_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -1855,9 +2038,13 @@ mod tests {
         let first_sg = engine.get_suggestions("hun", 5);
         assert_eq!(first_sg[0].0, "हुँ");
 
-        engine.set_context_word("हामी");
+        engine.set_context_word("तिनीहरू");
         let plural = engine.get_suggestions("hun", 5);
         assert_eq!(plural[0].0, "हुन्");
+
+        engine.set_context_word("हामी");
+        let first_pl = engine.get_suggestions("haun", 5);
+        assert!(first_pl[0].0 == "हौँ" || first_pl[0].0 == "हौं");
 
         engine.set_context_word("तिनीहरू");
         let past_plural = engine.get_suggestions("thiye", 5);

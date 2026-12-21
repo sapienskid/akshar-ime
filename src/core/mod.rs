@@ -11,6 +11,7 @@ pub mod english_phonetic;
 pub mod holdout;
 pub mod lexicon;
 pub mod multi_key_generator;
+pub mod neural;
 pub mod normalizer;
 pub mod phonetic_key;
 pub mod reranker;
@@ -86,6 +87,7 @@ pub mod ablation {
     // shipped binary, the same way the older components are.
     cached_flag!(no_english_candidates, "AKSHAR_NO_ENGLISH_CANDIDATES");
     cached_flag!(no_multi_key, "AKSHAR_NO_MULTI_KEY");
+    cached_flag!(no_neural, "AKSHAR_NO_NEURAL");
 
     /// Dense/heuristic blend override; `None` means use the compiled GAMMA.
     /// Non-finite values (NaN/±inf from a bad env string) are rejected here
