@@ -16,8 +16,10 @@ use std::io::Read;
 const PAD: usize = 0;
 const BOS: usize = 1;
 const EOS: usize = 2;
-const MAGIC: &[u8; 8] = b"AKNEUR01";
-const VERSION: u32 = 1;
+const MAGIC_V1: &[u8; 8] = b"AKNEUR01";
+const MAGIC_V2: &[u8; 8] = b"AKNEUR02";
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
 
 #[derive(Clone)]
 pub struct QMatrix {
@@ -85,7 +87,10 @@ struct EncLayer {
     wk: QMatrix,
     wv: QMatrix,
     wo: QMatrix,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
     ln2: Vec<f32>,
+    w_gate: Option<QMatrix>, // Some => SwiGLU (w1=w_up, w2=w_down); None => GELU (w1, w2)
     w1: QMatrix,
     w2: QMatrix,
 }
@@ -97,12 +102,17 @@ struct DecLayer {
     swk: QMatrix,
     swv: QMatrix,
     swo: QMatrix,
+    sq_norm: Option<Vec<f32>>,
+    sk_norm: Option<Vec<f32>>,
     ln2: Vec<f32>,
     cwq: QMatrix,
     cwk: QMatrix,
     cwv: QMatrix,
     cwo: QMatrix,
+    cq_norm: Option<Vec<f32>>,
+    ck_norm: Option<Vec<f32>>,
     ln3: Vec<f32>,
+    w_gate: Option<QMatrix>,
     w1: QMatrix,
     w2: QMatrix,
 }
@@ -117,13 +127,16 @@ pub struct NeuralTranslit {
     pub tgt_vocab: usize,
     pub max_src: usize,
     pub max_tgt: usize,
+    use_rope: bool,
+    rope_cos: Vec<f32>, // [max_len * (head_dim / 2)]
+    rope_sin: Vec<f32>,
     src_stoi: HashMap<char, usize>,
     tgt_stoi: HashMap<char, usize>,
     tgt_itos: Vec<char>,
     src_emb: QMatrix,
-    src_pos: QMatrix,
+    src_pos: Option<QMatrix>,
     tgt_emb: QMatrix,
-    tgt_pos: QMatrix,
+    tgt_pos: Option<QMatrix>,
     enc_layers: Vec<EncLayer>,
     enc_ln_f: Vec<f32>,
     dec_layers: Vec<DecLayer>,
@@ -149,12 +162,14 @@ struct DecScratch {
     ctx: Vec<f32>,
     proj: Vec<f32>,
     ff_h: Vec<f32>,
+    ff_g: Vec<f32>,
+    head_tmp: Vec<f32>,
     attn_self: Vec<f32>,
     attn_cross: Vec<f32>,
 }
 
 impl DecScratch {
-    fn new(d: usize, d_ff: usize, ts: usize, max_tgt: usize) -> Self {
+    fn new(d: usize, head_dim: usize, d_ff: usize, ts: usize, max_tgt: usize) -> Self {
         Self {
             y: vec![0.0; d],
             ny: vec![0.0; d],
@@ -165,6 +180,8 @@ impl DecScratch {
             ctx: vec![0.0; d],
             proj: vec![0.0; d],
             ff_h: vec![0.0; d_ff],
+            ff_g: vec![0.0; d_ff],
+            head_tmp: vec![0.0; head_dim],
             attn_self: vec![0.0; max_tgt],
             attn_cross: vec![0.0; ts],
         }
@@ -357,6 +374,58 @@ fn gelu_tanh(x: f32) -> f32 {
 }
 
 #[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn apply_qk_norm(vec: &mut [f32], nh: usize, hd: usize, norm_w: &[f32], tmp: &mut [f32]) {
+    for h in 0..nh {
+        let off = h * hd;
+        let sl = &mut vec[off..off + hd];
+        rmsnorm(sl, norm_w, tmp);
+        sl.copy_from_slice(tmp);
+    }
+}
+
+#[inline]
+fn apply_rope(vec: &mut [f32], nh: usize, hd: usize, pos: usize, cos: &[f32], sin: &[f32]) {
+    let half = hd / 2;
+    let row = pos * half;
+    let c = &cos[row..row + half];
+    let s = &sin[row..row + half];
+    for h in 0..nh {
+        let off = h * hd;
+        let (x1, x2) = vec[off..off + hd].split_at_mut(half);
+        for i in 0..half {
+            let a = x1[i];
+            let b = x2[i];
+            x1[i] = a * c[i] - b * s[i];
+            x2[i] = a * s[i] + b * c[i];
+        }
+    }
+}
+
+fn build_rope_cache(max_len: usize, head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2;
+    let mut cos = Vec::with_capacity(max_len * half);
+    let mut sin = Vec::with_capacity(max_len * half);
+    let mut inv_freq = Vec::with_capacity(half);
+    for i in 0..half {
+        inv_freq.push(1.0 / theta.powf((2 * i) as f32 / head_dim as f32));
+    }
+    for p in 0..max_len {
+        let pf = p as f32;
+        for &f in &inv_freq {
+            let ang = pf * f;
+            cos.push(ang.cos());
+            sin.push(ang.sin());
+        }
+    }
+    (cos, sin)
+}
+
+#[inline]
 fn softmax_inplace(x: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for &v in x.iter() {
@@ -408,11 +477,15 @@ impl NeuralTranslit {
     pub fn from_bytes(buf: &[u8]) -> Result<Self, String> {
         let mut r = Reader { buf, pos: 0 };
         let magic = r.read_bytes(8)?;
-        if magic != MAGIC {
+        let is_v2 = if magic == MAGIC_V2 {
+            true
+        } else if magic == MAGIC_V1 {
+            false
+        } else {
             return Err("invalid neural model magic".into());
-        }
+        };
         let ver = r.read_u32()?;
-        if ver != VERSION {
+        if (is_v2 && ver != VERSION_V2) || (!is_v2 && ver != VERSION_V1) {
             return Err(format!("unsupported neural model version: {ver}"));
         }
         let d_model = r.read_u32()? as usize;
@@ -428,6 +501,19 @@ impl NeuralTranslit {
             return Err("invalid d_model/n_heads".into());
         }
         let head_dim = d_model / n_heads;
+        if is_v2 && !head_dim.is_multiple_of(2) {
+            return Err("AKNEUR02 requires even head_dim for RoPE".into());
+        }
+        let (rope_cos, rope_sin) = if is_v2 {
+            let b = r.read_bytes(4)?;
+            let theta = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if !theta.is_finite() || theta <= 0.0 {
+                return Err("invalid rope_theta".into());
+            }
+            build_rope_cache(max_src.max(max_tgt), head_dim, theta)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let src_chars = r.read_vocab()?;
         let tgt_chars = r.read_vocab()?;
@@ -446,41 +532,112 @@ impl NeuralTranslit {
         }
 
         let src_emb = r.read_qmatrix(src_vocab, d_model)?;
-        let src_pos = r.read_qmatrix(max_src, d_model)?;
+        let src_pos = if is_v2 {
+            None
+        } else {
+            Some(r.read_qmatrix(max_src, d_model)?)
+        };
         let tgt_emb = r.read_qmatrix(tgt_vocab, d_model)?;
-        let tgt_pos = r.read_qmatrix(max_tgt, d_model)?;
+        let tgt_pos = if is_v2 {
+            None
+        } else {
+            Some(r.read_qmatrix(max_tgt, d_model)?)
+        };
 
         let mut enc_layers = Vec::with_capacity(n_enc);
         for _ in 0..n_enc {
+            let ln1 = r.read_f32_vec(d_model)?;
+            let wq = r.read_qmatrix(d_model, d_model)?;
+            let wk = r.read_qmatrix(d_model, d_model)?;
+            let wv = r.read_qmatrix(d_model, d_model)?;
+            let wo = r.read_qmatrix(d_model, d_model)?;
+            let (q_norm, k_norm) = if is_v2 {
+                (
+                    Some(r.read_f32_vec(head_dim)?),
+                    Some(r.read_f32_vec(head_dim)?),
+                )
+            } else {
+                (None, None)
+            };
+            let ln2 = r.read_f32_vec(d_model)?;
+            let w_gate = if is_v2 {
+                Some(r.read_qmatrix(d_ff, d_model)?)
+            } else {
+                None
+            };
+            let w1 = r.read_qmatrix(d_ff, d_model)?;
+            let w2 = r.read_qmatrix(d_model, d_ff)?;
             enc_layers.push(EncLayer {
-                ln1: r.read_f32_vec(d_model)?,
-                wq: r.read_qmatrix(d_model, d_model)?,
-                wk: r.read_qmatrix(d_model, d_model)?,
-                wv: r.read_qmatrix(d_model, d_model)?,
-                wo: r.read_qmatrix(d_model, d_model)?,
-                ln2: r.read_f32_vec(d_model)?,
-                w1: r.read_qmatrix(d_ff, d_model)?,
-                w2: r.read_qmatrix(d_model, d_ff)?,
+                ln1,
+                wq,
+                wk,
+                wv,
+                wo,
+                q_norm,
+                k_norm,
+                ln2,
+                w_gate,
+                w1,
+                w2,
             });
         }
         let enc_ln_f = r.read_f32_vec(d_model)?;
 
         let mut dec_layers = Vec::with_capacity(n_dec);
         for _ in 0..n_dec {
+            let ln1 = r.read_f32_vec(d_model)?;
+            let swq = r.read_qmatrix(d_model, d_model)?;
+            let swk = r.read_qmatrix(d_model, d_model)?;
+            let swv = r.read_qmatrix(d_model, d_model)?;
+            let swo = r.read_qmatrix(d_model, d_model)?;
+            let (sq_norm, sk_norm) = if is_v2 {
+                (
+                    Some(r.read_f32_vec(head_dim)?),
+                    Some(r.read_f32_vec(head_dim)?),
+                )
+            } else {
+                (None, None)
+            };
+            let ln2 = r.read_f32_vec(d_model)?;
+            let cwq = r.read_qmatrix(d_model, d_model)?;
+            let cwk = r.read_qmatrix(d_model, d_model)?;
+            let cwv = r.read_qmatrix(d_model, d_model)?;
+            let cwo = r.read_qmatrix(d_model, d_model)?;
+            let (cq_norm, ck_norm) = if is_v2 {
+                (
+                    Some(r.read_f32_vec(head_dim)?),
+                    Some(r.read_f32_vec(head_dim)?),
+                )
+            } else {
+                (None, None)
+            };
+            let ln3 = r.read_f32_vec(d_model)?;
+            let w_gate = if is_v2 {
+                Some(r.read_qmatrix(d_ff, d_model)?)
+            } else {
+                None
+            };
+            let w1 = r.read_qmatrix(d_ff, d_model)?;
+            let w2 = r.read_qmatrix(d_model, d_ff)?;
             dec_layers.push(DecLayer {
-                ln1: r.read_f32_vec(d_model)?,
-                swq: r.read_qmatrix(d_model, d_model)?,
-                swk: r.read_qmatrix(d_model, d_model)?,
-                swv: r.read_qmatrix(d_model, d_model)?,
-                swo: r.read_qmatrix(d_model, d_model)?,
-                ln2: r.read_f32_vec(d_model)?,
-                cwq: r.read_qmatrix(d_model, d_model)?,
-                cwk: r.read_qmatrix(d_model, d_model)?,
-                cwv: r.read_qmatrix(d_model, d_model)?,
-                cwo: r.read_qmatrix(d_model, d_model)?,
-                ln3: r.read_f32_vec(d_model)?,
-                w1: r.read_qmatrix(d_ff, d_model)?,
-                w2: r.read_qmatrix(d_model, d_ff)?,
+                ln1,
+                swq,
+                swk,
+                swv,
+                swo,
+                sq_norm,
+                sk_norm,
+                ln2,
+                cwq,
+                cwk,
+                cwv,
+                cwo,
+                cq_norm,
+                ck_norm,
+                ln3,
+                w_gate,
+                w1,
+                w2,
             });
         }
         let dec_ln_f = r.read_f32_vec(d_model)?;
@@ -495,6 +652,9 @@ impl NeuralTranslit {
             tgt_vocab,
             max_src,
             max_tgt,
+            use_rope: is_v2,
+            rope_cos,
+            rope_sin,
             src_stoi,
             tgt_stoi,
             tgt_itos,
@@ -517,11 +677,7 @@ impl NeuralTranslit {
         let hd = self.head_dim;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let mut src_ids = Vec::with_capacity(roman.len() + 2);
-        // Optional language tag token (e.g. `>` for Nepali in multilingual Hindi+Nepali models).
-        if let Some(&tag) = self.src_stoi.get(&'>') {
-            src_ids.push(tag);
-        }
+        let mut src_ids = Vec::with_capacity(roman.len() + 1);
         for ch in roman.chars() {
             let lc = ch.to_ascii_lowercase();
             if let Some(&id) = self.src_stoi.get(&lc) {
@@ -537,9 +693,11 @@ impl NeuralTranslit {
         let mut pos_tmp = vec![0.0f32; d];
         for (t, &id) in src_ids.iter().enumerate() {
             self.src_emb.row_into(id, &mut x[t * d..(t + 1) * d]);
-            self.src_pos.row_into(t, &mut pos_tmp);
-            for j in 0..d {
-                x[t * d + j] += pos_tmp[j];
+            if let Some(ref sp) = self.src_pos {
+                sp.row_into(t, &mut pos_tmp);
+                for j in 0..d {
+                    x[t * d + j] += pos_tmp[j];
+                }
             }
         }
 
@@ -550,6 +708,8 @@ impl NeuralTranslit {
         let mut ctx = vec![0.0f32; ts * d];
         let mut proj = vec![0.0f32; d];
         let mut ff_h = vec![0.0f32; self.d_ff];
+        let mut ff_g = vec![0.0f32; self.d_ff];
+        let mut head_tmp = vec![0.0f32; hd];
         let mut attn_w = vec![0.0f32; ts];
 
         for layer in &self.enc_layers {
@@ -563,6 +723,28 @@ impl NeuralTranslit {
                 layer.wq.matvec(nx, &mut q[t * d..(t + 1) * d]);
                 layer.wk.matvec(nx, &mut k[t * d..(t + 1) * d]);
                 layer.wv.matvec(nx, &mut v[t * d..(t + 1) * d]);
+                if let (Some(qn), Some(kn)) = (layer.q_norm.as_deref(), layer.k_norm.as_deref()) {
+                    apply_qk_norm(&mut q[t * d..(t + 1) * d], nh, hd, qn, &mut head_tmp);
+                    apply_qk_norm(&mut k[t * d..(t + 1) * d], nh, hd, kn, &mut head_tmp);
+                }
+                if self.use_rope {
+                    apply_rope(
+                        &mut q[t * d..(t + 1) * d],
+                        nh,
+                        hd,
+                        t,
+                        &self.rope_cos,
+                        &self.rope_sin,
+                    );
+                    apply_rope(
+                        &mut k[t * d..(t + 1) * d],
+                        nh,
+                        hd,
+                        t,
+                        &self.rope_cos,
+                        &self.rope_sin,
+                    );
+                }
             }
             for t in 0..ts {
                 for h in 0..nh {
@@ -597,9 +779,18 @@ impl NeuralTranslit {
                     &layer.ln2,
                     &mut norm_x[t * d..(t + 1) * d],
                 );
-                layer.w1.matvec(&norm_x[t * d..(t + 1) * d], &mut ff_h);
-                for hv in &mut ff_h {
-                    *hv = gelu_tanh(*hv);
+                let nx = &norm_x[t * d..(t + 1) * d];
+                if let Some(ref wg) = layer.w_gate {
+                    wg.matvec(nx, &mut ff_g);
+                    layer.w1.matvec(nx, &mut ff_h);
+                    for (hv, &gv) in ff_h.iter_mut().zip(ff_g.iter()) {
+                        *hv *= silu(gv);
+                    }
+                } else {
+                    layer.w1.matvec(nx, &mut ff_h);
+                    for hv in &mut ff_h {
+                        *hv = gelu_tanh(*hv);
+                    }
                 }
                 layer.w2.matvec(&ff_h, &mut proj);
                 for j in 0..d {
@@ -624,6 +815,9 @@ impl NeuralTranslit {
             for t in 0..ts {
                 let m = &norm_x[t * d..(t + 1) * d];
                 layer.cwk.matvec(m, &mut ck[t * d..(t + 1) * d]);
+                if let Some(ckn) = layer.ck_norm.as_deref() {
+                    apply_qk_norm(&mut ck[t * d..(t + 1) * d], nh, hd, ckn, &mut head_tmp);
+                }
                 layer.cwv.matvec(m, &mut cv[t * d..(t + 1) * d]);
             }
             cross_k.push(ck);
@@ -658,9 +852,11 @@ impl NeuralTranslit {
         let tk_self = chain.len();
 
         self.tgt_emb.row_into(tok, &mut sc.y);
-        self.tgt_pos.row_into(step, &mut sc.pos_tmp);
-        for j in 0..d {
-            sc.y[j] += sc.pos_tmp[j];
+        if let Some(ref tp) = self.tgt_pos {
+            tp.row_into(step, &mut sc.pos_tmp);
+            for j in 0..d {
+                sc.y[j] += sc.pos_tmp[j];
+            }
         }
 
         for (li, layer) in self.dec_layers.iter().enumerate() {
@@ -668,6 +864,14 @@ impl NeuralTranslit {
             layer.swq.matvec(&sc.ny, &mut sc.q);
             layer.swk.matvec(&sc.ny, &mut sc.k_new);
             layer.swv.matvec(&sc.ny, &mut sc.v_new);
+            if let (Some(qn), Some(kn)) = (layer.sq_norm.as_deref(), layer.sk_norm.as_deref()) {
+                apply_qk_norm(&mut sc.q, nh, hd, qn, &mut sc.head_tmp);
+                apply_qk_norm(&mut sc.k_new, nh, hd, kn, &mut sc.head_tmp);
+            }
+            if self.use_rope {
+                apply_rope(&mut sc.q, nh, hd, step, &self.rope_cos, &self.rope_sin);
+                apply_rope(&mut sc.k_new, nh, hd, step, &self.rope_cos, &self.rope_sin);
+            }
             arena.set_kv(node_id, li, &sc.k_new, &sc.v_new);
 
             let aw_self = &mut sc.attn_self[..tk_self];
@@ -700,6 +904,9 @@ impl NeuralTranslit {
 
             rmsnorm(&sc.y, &layer.ln2, &mut sc.ny);
             layer.cwq.matvec(&sc.ny, &mut sc.q);
+            if let Some(cqn) = layer.cq_norm.as_deref() {
+                apply_qk_norm(&mut sc.q, nh, hd, cqn, &mut sc.head_tmp);
+            }
             let ck_enc = &enc.cross_k[li];
             let cv_enc = &enc.cross_v[li];
             let aw_cross = &mut sc.attn_cross[..ts];
@@ -730,9 +937,17 @@ impl NeuralTranslit {
             }
 
             rmsnorm(&sc.y, &layer.ln3, &mut sc.ny);
-            layer.w1.matvec(&sc.ny, &mut sc.ff_h);
-            for hv in &mut sc.ff_h {
-                *hv = gelu_tanh(*hv);
+            if let Some(ref wg) = layer.w_gate {
+                wg.matvec(&sc.ny, &mut sc.ff_g);
+                layer.w1.matvec(&sc.ny, &mut sc.ff_h);
+                for (hv, &gv) in sc.ff_h.iter_mut().zip(sc.ff_g.iter()) {
+                    *hv *= silu(gv);
+                }
+            } else {
+                layer.w1.matvec(&sc.ny, &mut sc.ff_h);
+                for hv in &mut sc.ff_h {
+                    *hv = gelu_tanh(*hv);
+                }
             }
             layer.w2.matvec(&sc.ff_h, &mut sc.proj);
             for j in 0..d {
@@ -766,7 +981,7 @@ impl NeuralTranslit {
         let max_steps = self.max_tgt.saturating_sub(1);
 
         let mut arena = KvArena::with_capacity(n_dec, self.d_model, beam * max_steps + 2);
-        let mut sc = DecScratch::new(self.d_model, self.d_ff, enc.ts, self.max_tgt);
+        let mut sc = DecScratch::new(self.d_model, self.head_dim, self.d_ff, enc.ts, self.max_tgt);
         let mut chain = Vec::with_capacity(self.max_tgt);
         let mut log_probs = vec![0.0f32; self.tgt_vocab];
 
@@ -877,7 +1092,7 @@ impl NeuralTranslit {
         order.sort_by(|a, b| a.1.cmp(&b.1));
 
         let n_dec = self.dec_layers.len();
-        let mut sc = DecScratch::new(self.d_model, self.d_ff, enc.ts, self.max_tgt);
+        let mut sc = DecScratch::new(self.d_model, self.head_dim, self.d_ff, enc.ts, self.max_tgt);
         let mut chain = Vec::with_capacity(self.max_tgt);
         let mut arena = KvArena::with_capacity(n_dec, self.d_model, self.max_tgt + 2);
         // `lp_stack[d]` holds log P(next | prefix of length d), and `prefix_toks[d-1]`
