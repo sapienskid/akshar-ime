@@ -105,7 +105,12 @@ placeholder label and reports how many rows were filled.
 | :--- | :--- | :--- |
 | `data/pairs/{train,valid,test}.jsonl` | `make data-prepare` | 2,397,403 / 2,804 / 4,101 rows |
 | `data/lexicon.bin` | `make lexicon` | FST automaton, one byte per Devanagari char |
-| `data/akshar.model` | `make train && make model` | The shipped container |
+| `data/akshar.model` | `make train && make model` | The shipped non-neural v9 container (10.21 MB) |
+| `data/akshar_neural.bin` | `scripts/train_modern_nepali_xlit.py` | Optional `neural-xlit` branch INT8 forward `P(dev\|roman)` sidecar (`AKNEUR02`, 3.0 MB) |
+| `data/akshar_neural_bwd.bin` | `scripts/train_modern_nepali_xlit.py --direction backward` | Optional `neural-xlit` branch INT8 backward `P(roman\|dev)` sidecar (`AKNEUR02`, 1.2 MB) |
+| `data/akshar_neural_modern.bin` | `scripts/train_modern_nepali_xlit.py` | Previous forward `AKNEUR02` backup (3.0 MB; PyTorch checkpoints saved as `*_best.pt`) |
+
+Pre-built `neural-xlit` model binaries, PyTorch checkpoints (`*_best.pt`), the promoted `akshar.model` v9, and `SHA256SUMS` are archived on the GitHub prerelease `neural-xlit-2026-12-22`.
 
 `prepare_pairs` normalises every split so training and scoring share one
 convention: roman is trimmed and ASCII-lowercased, native is trimmed and

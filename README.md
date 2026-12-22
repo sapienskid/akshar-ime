@@ -45,6 +45,8 @@ Held-out Aksharantar Nepali test split (`data/pairs/test.jsonl`, 4,101 cases; po
 
 `reachable@50 = 91.78%` is the current ceiling on top-1 without expanding candidate generation: **8.22%** of test queries never surface the target word in the top 50, while **25.77pp is pure ranking headroom**. `docs/MANUAL.md` §2.3 and `docs/experiments/` hold the full per-stratum breakdowns and historical baselines.
 
+> **Branch note (`neural-xlit`):** This branch keeps `data/akshar.model` (`v9`) intact and adds an optional, strictly Nepali-only, pure-Rust INT8 neural sidecar (`src/core/neural.rs`, `AKNEUR02`, 3.0 MB forward + 1.2 MB backward, runtime AVX2+FMA) fused via a balanced 16-feature ListNet reranker. When the sidecar binaries are absent (or `AKSHAR_NO_NEURAL=1`), the engine falls back cleanly to `v9` above. With the sidecar loaded (`beam=6`, 1 thread): `test.jsonl` **71.25%** pooled (**85.48%** `AK-Freq`, **56.20%** NE, **91.05%** In@8, **93.71%** In@50, `23.71 ms`; `AKSHAR_NO_BWD=1`: **71.08%** at `13.20 ms`), `valid.jsonl` **78.85%** pooled, and `eval_stratified` **90.75%** Valid-Top1 (**82.08%** strict, **99.42%** Popup@5, **80.00%** Colloquial). See [`docs/experiments/2026-12-22-retrained-fwd-ab-eval.md`](docs/experiments/2026-12-22-retrained-fwd-ab-eval.md) and prerelease `neural-xlit-2026-12-22`.
+
 ---
 
 ## Quick Start

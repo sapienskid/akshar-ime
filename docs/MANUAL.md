@@ -247,6 +247,16 @@ Measured with `eval_langs --ceiling 50 --threads 1` on the promoted v9 unified c
 
 Traceable experiment logs: `docs/experiments/2026-11-25-e1-runtime-bugfixes.md` (runtime fixes), `2026-11-25-e2-em-aligner-kn-reverse-prior.md` (akshara phonetic DP + KN normalization), `2026-11-25-e3-unified-reranker.md` (45-feature unified log-linear reranker), `2026-11-25-e4-decoder-astar-latency.md` (shared edges, backward dead-end pruning, `DECODER_BEAM = 24`, conditional fallback), `2026-11-25-e5-e6-english-ne-submodel.md` (default single-language unification, English/NE G2P rules, and `UnifiedModel` v9 `eng_translit` sub-model), `2026-12-07-glides-chandrabindu-canonical-merge.md` (E7 canonical `decode_union` merge, `y`-glide/chandrabindu/`ह`-elision retrieval, and `colloquial_alt_roman`), and `2026-12-13-context-english-g2p-oov-blend.md` (E8–E9 reranker audit, morphosyntactic context wiring, English G2P/ortho fixes, and OOV-English adaptive blend).
 
+### Optional neural sidecar branch (`neural-xlit`, 2026-12-22)
+
+Branch `neural-xlit` keeps `data/akshar.model` (`v9`) intact and adds an optional, strictly Nepali-only, pure-Rust INT8 `AKNEUR02` (RoPE + per-head QK-Norm + SwiGLU, runtime AVX2+FMA) forward/backward sidecar (`src/core/neural.rs`) fused via a balanced 16-feature ListNet reranker fit strictly on `valid.jsonl`. When the sidecar files are absent (or `AKSHAR_NO_NEURAL=1`), the engine falls back identically to `v9` above. Full tables, A/B comparisons, and trade-offs are recorded in:
+
+- `docs/experiments/2026-12-21-audit-fixes-and-v10-experiment.md`
+- `docs/experiments/2026-12-21-neural-hybrid-eval.md`
+- `docs/experiments/2026-12-21-modern-nepali-rope-swiglu.md`
+- `docs/experiments/2026-12-21-avx2-listnet-bidirectional.md`
+- `docs/experiments/2026-12-22-retrained-fwd-ab-eval.md` (promoted weights and `AKSHAR_NO_BWD=1` latency trade-off; artifacts archived on GitHub prerelease `neural-xlit-2026-12-22`).
+
 ### Historical snapshot (2026-10-11, superseded by E1–E4 above)
 
 Re-measured 2026-10-11 on the then-shipped WASM container (`data/akshar_wasm.model`), retained for citation traceability. The 60.35% baseline below was measured on the native container before E1–E4 landed; both are superseded by the 65.76% / 85.88% / 90.95% results above.
