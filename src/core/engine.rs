@@ -1806,24 +1806,24 @@ fn load_bwd_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
 
 const NEURAL_FUSION_DIM: usize = 16;
 
-/// Default L2-regularized ListNet weights (balanced 5-fold CV strictly on valid.jsonl: 79.27% CV, 78.82% pooled).
+/// Default L2-regularized ListNet weights (balanced 5-fold CV strictly on valid.jsonl: 79.39% CV, 78.85% pooled).
 const DEFAULT_NEURAL_FUSION_WEIGHTS: [f64; NEURAL_FUSION_DIM] = [
-    0.80527,  // 0: raw neural log-prob P(dev|roman)
-    -0.29316, // 1: length-normalized P(dev|roman) (lp / len^0.6)
-    -0.16982, // 2: neural margin (nlp - best_nlp)
-    0.21785,  // 3: in_neural_beam (0/1)
-    -0.13556, // 4: neural_rank_inv (1 / (1 + rank))
-    -0.44253, // 5: wf_delta (wf_s - wf_top; 0 if neural-only)
-    1.66466,  // 6: in_wfst (0/1)
-    0.51230,  // 7: wf_rank_inv (1 / (1 + wf_rank))
-    4.72655,  // 8: lex_lvl (direct FST level / 255.0)
-    0.59665,  // 9: in_lex (0/1)
-    0.11426,  // 10: colloquial_exact (0/1)
-    1.27758,  // 11: eng_ortho * in_neural_beam
-    1.13585,  // 12: wf_delta * (1 - eng_ortho)
-    0.72377,  // 13: nlp_ln * eng_ortho
-    0.15695,  // 14: backward log-prob P(roman|dev)
-    -0.32992, // 15: length-normalized backward P(roman|dev)
+    0.83835,  // 0: raw neural log-prob P(dev|roman)
+    -0.62609, // 1: length-normalized P(dev|roman) (lp / len^0.6)
+    -0.13516, // 2: neural margin (nlp - best_nlp)
+    0.05384,  // 3: in_neural_beam (0/1)
+    0.16889,  // 4: neural_rank_inv (1 / (1 + rank))
+    -0.44071, // 5: wf_delta (wf_s - wf_top; 0 if neural-only)
+    1.70105,  // 6: in_wfst (0/1)
+    0.62680,  // 7: wf_rank_inv (1 / (1 + wf_rank))
+    5.51096,  // 8: lex_lvl (direct FST level / 255.0)
+    0.57879,  // 9: in_lex (0/1)
+    0.02954,  // 10: colloquial_exact (0/1)
+    1.81342,  // 11: eng_ortho * in_neural_beam
+    1.06627,  // 12: wf_delta * (1 - eng_ortho)
+    0.65834,  // 13: nlp_ln * eng_ortho
+    -0.10145, // 14: backward log-prob P(roman|dev)
+    0.56375,  // 15: length-normalized backward P(roman|dev)
 ];
 
 fn neural_fusion_weights() -> &'static [f64; NEURAL_FUSION_DIM] {
