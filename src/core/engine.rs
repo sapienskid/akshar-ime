@@ -182,6 +182,8 @@ pub struct ImeEngine {
     /// Ephemeral session state: never persisted, never learned.
     /// Optional INT8 pure-Rust Char-Transformer transliterator (`akshar_neural.bin`).
     neural: Option<crate::core::neural::NeuralTranslit>,
+    /// Optional INT8 pure-Rust backward `P(roman | dev)` model (`akshar_neural_bwd.bin`).
+    neural_bwd: Option<crate::core::neural::NeuralTranslit>,
     prev_word: Option<String>,
     suggestion_cache: RefCell<FxHashMap<String, Vec<(String, u64)>>>,
 }
@@ -457,7 +459,8 @@ impl ImeEngine {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
-            neural: load_neural_or_none(),
+            neural: load_neural_or_none("akshar_neural.bin"),
+            neural_bwd: load_bwd_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -562,7 +565,8 @@ impl ImeEngine {
             } else {
                 crate::core::reranker_weights::DEFAULT_SPARSE_SCALE
             },
-            neural: load_neural_or_none(),
+            neural: load_neural_or_none("akshar_neural.bin"),
+            neural_bwd: load_bwd_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -667,7 +671,8 @@ impl ImeEngine {
             dictionary_path: None,
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
-            neural: load_neural_or_none(),
+            neural: load_neural_or_none("akshar_neural.bin"),
+            neural_bwd: load_bwd_neural_or_none(),
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }
@@ -983,86 +988,228 @@ impl ImeEngine {
                     }
                 }
             }
+            let lex_lang_idx = self.lexicon.as_ref().and_then(|l| {
+                self.language
+                    .and_then(|idx| self.langs.get(idx))
+                    .and_then(|code| l.lang_index(code))
+            });
             let mut neural_ran = false;
             if let Some(neural) = self
                 .neural
                 .as_ref()
                 .filter(|_| !crate::core::ablation::no_neural())
             {
-                neural_ran = true;
-                let (beam, lex_alpha, wfst_beta) = neural_fusion_params();
-                let enc = neural.encode(roman);
-                let n_cands = neural.decode_beam_with_enc(&enc, beam, beam);
-                // Pool neural beam candidates with top WFST candidates, deduplicating.
-                let mut pool: Vec<(String, f64)> = Vec::with_capacity(n_cands.len() + 16);
-                let mut seen: rustc_hash::FxHashMap<String, usize> =
-                    rustc_hash::FxHashMap::default();
-                let wf_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
-                for (dev, s) in ranked.iter().take(16) {
-                    if !seen.contains_key(dev.as_str()) {
-                        seen.insert(dev.clone(), pool.len());
-                        pool.push((dev.clone(), *s - wf_top));
+                let gate = neural_gate_margin();
+                let eng_ortho =
+                    crate::core::english_loanword_upgrade::english_orthographic_score(roman) as f64;
+                let wf_top_lvl = ranked
+                    .first()
+                    .and_then(|(w, _)| self.lexicon.as_ref().map(|l| l.level(w, lex_lang_idx)))
+                    .unwrap_or(0);
+                let wf_gap = if ranked.len() >= 2 {
+                    ranked[0].1 - ranked[1].1
+                } else {
+                    0.0
+                };
+                // Confidence gate: skip neural on unambiguous high-frequency native FST hits,
+                // or SMS colloquial shortcuts (`xa->छ`, `vayo->भयो`, `hunxa->हुन्छ`) that the
+                // formal-corpus neural model has never seen.
+                let sms_shortcut = ranked.first().is_some_and(|(top_dev, _)| {
+                    (roman.contains('x') || roman.starts_with('v'))
+                        && eng_ortho < 0.25
+                        && crate::core::multi_key_generator::project_colloquial_keys(top_dev)
+                            .iter()
+                            .any(|k| k == roman)
+                });
+                let skip_neural = sms_shortcut
+                    || (gate > 0.0 && wf_gap >= gate && wf_top_lvl >= 60 && eng_ortho < 0.15);
+                if !skip_neural {
+                    neural_ran = true;
+                    let (beam, _lex_alpha, _wfst_beta) = neural_fusion_params();
+                    let w = neural_fusion_weights();
+                    let enc = neural.encode(roman);
+                    let n_cands = neural.decode_beam_with_enc(&enc, beam, beam);
+                    let wf_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
+                    // Expanded top-32 WFST pool (captures ranks 17..32 dropped by old take(16)).
+                    let mut pool: Vec<(String, f64, bool, usize)> =
+                        Vec::with_capacity(n_cands.len() + 32);
+                    let mut seen: rustc_hash::FxHashMap<String, usize> =
+                        rustc_hash::FxHashMap::default();
+                    for (wf_r, (dev, s)) in ranked.iter().take(32).enumerate() {
+                        if !seen.contains_key(dev.as_str()) {
+                            seen.insert(dev.clone(), pool.len());
+                            pool.push((dev.clone(), *s - wf_top, true, wf_r));
+                        }
                     }
-                }
-                let mut n_scores: rustc_hash::FxHashMap<String, f32> =
-                    rustc_hash::FxHashMap::default();
-                for (dev, lp) in n_cands {
-                    n_scores.insert(dev.clone(), lp);
-                    if !seen.contains_key(dev.as_str()) {
-                        seen.insert(dev.clone(), pool.len());
-                        pool.push((dev, -4.0)); // baseline WFST delta for neural-only hits
+                    let mut n_scores: rustc_hash::FxHashMap<String, (f32, usize)> =
+                        rustc_hash::FxHashMap::default();
+                    for (nr, (dev, lp)) in n_cands.into_iter().enumerate() {
+                        n_scores.insert(dev.clone(), (lp, nr));
+                        if !seen.contains_key(dev.as_str()) {
+                            seen.insert(dev.clone(), pool.len());
+                            pool.push((dev, 0.0, false, 32));
+                        }
                     }
-                }
-                // Score any pooled candidate not already scored by the neural beam.
-                let missing: Vec<&str> = pool
-                    .iter()
-                    .filter(|(d, _)| !n_scores.contains_key(d.as_str()))
-                    .map(|(d, _)| d.as_str())
-                    .collect();
-                if !missing.is_empty() {
-                    let scored = neural.score_candidates(&enc, &missing);
-                    for (d, sc) in missing.into_iter().zip(scored) {
-                        n_scores.insert(d.to_string(), sc);
+                    let missing: Vec<&str> = pool
+                        .iter()
+                        .filter(|(d, _, _, _)| !n_scores.contains_key(d.as_str()))
+                        .map(|(d, _, _, _)| d.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        let scored = neural.score_candidates(&enc, &missing);
+                        for (d, sc) in missing.into_iter().zip(scored) {
+                            n_scores.insert(d.to_string(), (sc, usize::MAX));
+                        }
                     }
-                }
-                let mut fused: Vec<(String, f64)> = pool
-                    .into_iter()
-                    .map(|(dev, wf_delta)| {
-                        let nlp = n_scores.get(dev.as_str()).copied().unwrap_or(-50.0) as f64;
-                        let lf = (1.0 + counts.count(&dev)).ln();
-                        let s = nlp + lex_alpha * lf + wfst_beta * wf_delta;
-                        (dev, s)
-                    })
-                    .collect();
-                fused.sort_by(|a, b| b.1.total_cmp(&a.1));
-                // Append remaining WFST tail below fused top pool for deep recall@50.
-                let fused_set: rustc_hash::FxHashSet<String> =
-                    fused.iter().map(|(d, _)| d.clone()).collect();
-                let tail_base = fused.last().map(|(_, s)| *s).unwrap_or(0.0) - 1.0;
-                for (i, (dev, _)) in ranked.into_iter().enumerate() {
-                    if !fused_set.contains(&dev) {
-                        fused.push((dev, tail_base - (i as f64) * 1e-4));
+                    let best_nlp = n_scores
+                        .values()
+                        .map(|(lp, _)| *lp as f64)
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .max(-50.0);
+
+                    // Score top-12 candidates (ranked by preliminary forward+WFST) with the
+                    // optional backward `P(roman | dev)` model for noisy-channel reranking.
+                    let roman_len = roman.chars().count().max(1) as f64;
+                    let mut bwd_scores: rustc_hash::FxHashMap<usize, f64> =
+                        rustc_hash::FxHashMap::default();
+                    if let Some(bwd) = self
+                        .neural_bwd
+                        .as_ref()
+                        .filter(|_| !crate::core::ablation::no_neural())
+                    {
+                        let mut prelim: Vec<(usize, f64)> = pool
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (dev, wf_delta, in_wfst, _))| {
+                                let nlp = n_scores
+                                    .get(dev.as_str())
+                                    .map(|(lp, _)| *lp as f64)
+                                    .unwrap_or(-50.0);
+                                let wf_t = if *in_wfst { 0.8 * wf_delta } else { -2.0 };
+                                (idx, nlp + wf_t)
+                            })
+                            .collect();
+                        prelim.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        for (idx, _) in prelim.into_iter().take(12) {
+                            let benc = bwd.encode(&pool[idx].0);
+                            let sc = bwd.score_candidates(&benc, &[roman])[0] as f64;
+                            bwd_scores.insert(idx, sc);
+                        }
                     }
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let dump_path = std::env::var("AKSHAR_DUMP_FUSION").ok();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let mut dump_lines = if dump_path.is_some() {
+                        String::with_capacity(pool.len() * 144)
+                    } else {
+                        String::new()
+                    };
+
+                    let bwd_fallback = bwd_scores
+                        .values()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min)
+                        .min(-6.0)
+                        - 2.0;
+
+                    let mut fused: Vec<(String, f64)> = Vec::with_capacity(pool.len());
+                    for (idx, (dev, wf_delta, in_wfst, wf_rank)) in pool.into_iter().enumerate() {
+                        let (nlp_f32, nr) = n_scores
+                            .get(dev.as_str())
+                            .copied()
+                            .unwrap_or((-50.0, usize::MAX));
+                        let in_n_beam = nr != usize::MAX;
+                        let lex_lvl_u8 = self
+                            .lexicon
+                            .as_ref()
+                            .map(|l| l.level(&dev, lex_lang_idx))
+                            .unwrap_or(0);
+                        let col_hit =
+                            crate::core::multi_key_generator::project_colloquial_keys(&dev)
+                                .iter()
+                                .any(|k| k == roman);
+                        let bwd_nlp =
+                            bwd_scores
+                                .get(&idx)
+                                .copied()
+                                .unwrap_or(if self.neural_bwd.is_some() {
+                                    bwd_fallback
+                                } else {
+                                    0.0
+                                });
+                        let f = extract_fusion_features(
+                            &dev,
+                            nlp_f32 as f64,
+                            best_nlp,
+                            in_n_beam,
+                            nr,
+                            wf_delta,
+                            in_wfst,
+                            wf_rank,
+                            lex_lvl_u8,
+                            col_hit,
+                            eng_ortho,
+                            bwd_nlp,
+                            roman_len,
+                        );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if dump_path.is_some() {
+                            use std::fmt::Write;
+                            let _ = write!(dump_lines, "{roman}\t{dev}");
+                            for v in f {
+                                let _ = write!(dump_lines, "\t{v:.6}");
+                            }
+                            dump_lines.push('\n');
+                        }
+                        let mut s = 0.0f64;
+                        for (wv, fv) in w.iter().zip(f.iter()) {
+                            s += wv * fv;
+                        }
+                        fused.push((dev, s));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(ref dp) = dump_path {
+                        use std::io::Write;
+                        if let Ok(mut file) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(dp)
+                        {
+                            let _ = file.write_all(dump_lines.as_bytes());
+                        }
+                    }
+                    fused.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let fused_set: rustc_hash::FxHashSet<String> =
+                        fused.iter().map(|(d, _)| d.clone()).collect();
+                    let tail_base = fused.last().map(|(_, s)| *s).unwrap_or(0.0) - 1.0;
+                    for (i, (dev, _)) in ranked.into_iter().enumerate() {
+                        if !fused_set.contains(&dev) {
+                            fused.push((dev, tail_base - (i as f64) * 1e-4));
+                        }
+                    }
+                    ranked = fused;
                 }
-                ranked = fused;
             }
             if !ctx_winners.is_empty() {
                 let s_top = ranked.first().map(|(_, s)| *s).unwrap_or(0.0);
                 let mut changed = false;
                 if neural_ran {
-                    // The neural model is context-free; preserve grammatical agreement
-                    // among candidates that were already close in the WFST reranker.
-                    for (dev, s) in &mut ranked {
+                    // The neural models are context-free; preserve grammatical agreement only
+                    // for candidates already competitive in WFST (0.65 window) and fused top-5.
+                    for (rank_i, (dev, s)) in ranked.iter_mut().take(5).enumerate() {
                         if let Some(&bonus) = ctx_winners.get(dev.as_str()) {
-                            *s = s_top + bonus;
+                            *s = s_top + bonus + (5 - rank_i) as f64 * 1e-4;
                             changed = true;
                         }
                     }
                 } else {
                     for (dev, s) in &mut ranked {
                         if let Some(&bonus) = ctx_winners.get(dev.as_str()) {
-                            *s += bonus;
-                            changed = true;
+                            if s_top - *s <= 0.65 {
+                                *s += bonus;
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1622,11 +1769,11 @@ fn data_path(_file: &str) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+fn load_neural_or_none(file: &str) -> Option<crate::core::neural::NeuralTranslit> {
     if crate::core::ablation::no_neural() {
         return None;
     }
-    let p = data_path("akshar_neural.bin");
+    let p = data_path(file);
     if !p.exists() {
         return None;
     }
@@ -1639,9 +1786,138 @@ fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn load_bwd_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+    if std::env::var("AKSHAR_NO_BWD").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    load_neural_or_none("akshar_neural_bwd.bin")
+}
+
 #[cfg(target_arch = "wasm32")]
-fn load_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+fn load_neural_or_none(_file: &str) -> Option<crate::core::neural::NeuralTranslit> {
     None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_bwd_neural_or_none() -> Option<crate::core::neural::NeuralTranslit> {
+    None
+}
+
+const NEURAL_FUSION_DIM: usize = 16;
+
+/// Default L2-regularized ListNet weights (balanced 5-fold CV strictly on valid.jsonl: 79.27% CV, 78.82% pooled).
+const DEFAULT_NEURAL_FUSION_WEIGHTS: [f64; NEURAL_FUSION_DIM] = [
+    0.80527,  // 0: raw neural log-prob P(dev|roman)
+    -0.29316, // 1: length-normalized P(dev|roman) (lp / len^0.6)
+    -0.16982, // 2: neural margin (nlp - best_nlp)
+    0.21785,  // 3: in_neural_beam (0/1)
+    -0.13556, // 4: neural_rank_inv (1 / (1 + rank))
+    -0.44253, // 5: wf_delta (wf_s - wf_top; 0 if neural-only)
+    1.66466,  // 6: in_wfst (0/1)
+    0.51230,  // 7: wf_rank_inv (1 / (1 + wf_rank))
+    4.72655,  // 8: lex_lvl (direct FST level / 255.0)
+    0.59665,  // 9: in_lex (0/1)
+    0.11426,  // 10: colloquial_exact (0/1)
+    1.27758,  // 11: eng_ortho * in_neural_beam
+    1.13585,  // 12: wf_delta * (1 - eng_ortho)
+    0.72377,  // 13: nlp_ln * eng_ortho
+    0.15695,  // 14: backward log-prob P(roman|dev)
+    -0.32992, // 15: length-normalized backward P(roman|dev)
+];
+
+fn neural_fusion_weights() -> &'static [f64; NEURAL_FUSION_DIM] {
+    #[cfg(target_arch = "wasm32")]
+    {
+        &DEFAULT_NEURAL_FUSION_WEIGHTS
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static W: std::sync::OnceLock<[f64; NEURAL_FUSION_DIM]> = std::sync::OnceLock::new();
+        W.get_or_init(|| {
+            if let Ok(s) = std::env::var("AKSHAR_NEURAL_WEIGHTS") {
+                let vals: Vec<f64> = s
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .collect();
+                if vals.len() == NEURAL_FUSION_DIM {
+                    let mut arr = [0.0; NEURAL_FUSION_DIM];
+                    arr.copy_from_slice(&vals);
+                    return arr;
+                }
+            }
+            DEFAULT_NEURAL_FUSION_WEIGHTS
+        })
+    }
+}
+
+fn neural_gate_margin() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0.0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static G: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *G.get_or_init(|| {
+            std::env::var("AKSHAR_NEURAL_GATE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0)
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn extract_fusion_features(
+    dev: &str,
+    nlp: f64,
+    best_nlp: f64,
+    in_n_beam: bool,
+    n_rank: usize,
+    wf_delta: f64,
+    in_wfst: bool,
+    wf_rank: usize,
+    lex_lvl_u8: u8,
+    colloquial_hit: bool,
+    eng_ortho: f64,
+    bwd_nlp: f64,
+    roman_len: f64,
+) -> [f64; NEURAL_FUSION_DIM] {
+    let char_len = dev.chars().count().max(1) as f64;
+    let nlp_ln = nlp / char_len.powf(0.6);
+    let bwd_ln = bwd_nlp / roman_len.max(1.0).powf(0.6);
+    let eo = eng_ortho.clamp(0.0, 1.0);
+    let in_b = if in_n_beam { 1.0 } else { 0.0 };
+    [
+        nlp,
+        nlp_ln,
+        (nlp - best_nlp).max(-20.0),
+        in_b,
+        if in_n_beam {
+            1.0 / (1.0 + n_rank as f64)
+        } else {
+            0.0
+        },
+        wf_delta.max(-10.0),
+        if in_wfst { 1.0 } else { 0.0 },
+        if in_wfst {
+            1.0 / (1.0 + wf_rank as f64)
+        } else {
+            0.0
+        },
+        lex_lvl_u8 as f64 / 255.0,
+        if lex_lvl_u8 > 0 { 1.0 } else { 0.0 },
+        if colloquial_hit { 1.0 } else { 0.0 },
+        eo * in_b,
+        wf_delta.max(-10.0) * (1.0 - eo),
+        nlp_ln * eo,
+        bwd_nlp,
+        bwd_ln,
+    ]
 }
 
 fn neural_fusion_params() -> (usize, f64, f64) {
@@ -1812,6 +2088,7 @@ mod tests {
             sparse_table: None,
             sparse_scale: crate::core::reranker_weights::DEFAULT_SPARSE_SCALE,
             neural: None,
+            neural_bwd: None,
             prev_word: None,
             suggestion_cache: RefCell::new(FxHashMap::default()),
         }

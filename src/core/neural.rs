@@ -40,9 +40,63 @@ impl QMatrix {
         }
     }
 
-    /// 8-lane unrolled symmetric-INT8 matrix-vector product: `out = W * x`.
+    /// Symmetric-INT8 matrix-vector product: `out = W * x`.
+    /// Uses AVX2+FMA on x86_64 when available, with an 8-lane unrolled scalar fallback.
     #[inline]
     fn matvec(&self, x: &[f32], out: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                // SAFETY: runtime feature check above guarantees AVX2 and FMA support.
+                unsafe {
+                    self.matvec_avx2(x, out);
+                }
+                return;
+            }
+        }
+        self.matvec_scalar(x, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn matvec_avx2(&self, x: &[f32], out: &mut [f32]) {
+        use std::arch::x86_64::*;
+        let cols = self.cols;
+        let x_ptr = x.as_ptr();
+        for (r, dst) in out.iter_mut().enumerate() {
+            let row_ptr = self.data.as_ptr().add(r * cols);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut idx = 0usize;
+            while idx + 16 <= cols {
+                let q0 = _mm_loadl_epi64(row_ptr.add(idx) as *const __m128i);
+                let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0));
+                let x0 = _mm256_loadu_ps(x_ptr.add(idx));
+                acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+
+                let q1 = _mm_loadl_epi64(row_ptr.add(idx + 8) as *const __m128i);
+                let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1));
+                let x1 = _mm256_loadu_ps(x_ptr.add(idx + 8));
+                acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+                idx += 16;
+            }
+            let sum_v = _mm256_add_ps(acc0, acc1);
+            let hi = _mm256_extractf128_ps(sum_v, 1);
+            let lo = _mm256_castps256_ps128(sum_v);
+            let s4 = _mm_add_ps(lo, hi);
+            let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+            let mut acc = _mm_cvtss_f32(s1);
+            while idx < cols {
+                acc += (*row_ptr.add(idx) as f32) * (*x_ptr.add(idx));
+                idx += 1;
+            }
+            *dst = acc * self.scales[r];
+        }
+    }
+
+    #[inline]
+    fn matvec_scalar(&self, x: &[f32], out: &mut [f32]) {
         let cols = self.cols;
         debug_assert_eq!(x.len(), cols);
         debug_assert_eq!(out.len(), self.rows);
@@ -163,13 +217,12 @@ struct DecScratch {
     proj: Vec<f32>,
     ff_h: Vec<f32>,
     ff_g: Vec<f32>,
-    head_tmp: Vec<f32>,
     attn_self: Vec<f32>,
     attn_cross: Vec<f32>,
 }
 
 impl DecScratch {
-    fn new(d: usize, head_dim: usize, d_ff: usize, ts: usize, max_tgt: usize) -> Self {
+    fn new(d: usize, d_ff: usize, ts: usize, max_tgt: usize) -> Self {
         Self {
             y: vec![0.0; d],
             ny: vec![0.0; d],
@@ -181,7 +234,6 @@ impl DecScratch {
             proj: vec![0.0; d],
             ff_h: vec![0.0; d_ff],
             ff_g: vec![0.0; d_ff],
-            head_tmp: vec![0.0; head_dim],
             attn_self: vec![0.0; max_tgt],
             attn_cross: vec![0.0; ts],
         }
@@ -379,12 +431,19 @@ fn silu(x: f32) -> f32 {
 }
 
 #[inline]
-fn apply_qk_norm(vec: &mut [f32], nh: usize, hd: usize, norm_w: &[f32], tmp: &mut [f32]) {
+fn apply_qk_norm(vec: &mut [f32], nh: usize, hd: usize, norm_w: &[f32]) {
+    let inv_n = 1.0 / (hd as f32);
     for h in 0..nh {
         let off = h * hd;
         let sl = &mut vec[off..off + hd];
-        rmsnorm(sl, norm_w, tmp);
-        sl.copy_from_slice(tmp);
+        let mut sum_sq = 0.0f32;
+        for &v in sl.iter() {
+            sum_sq += v * v;
+        }
+        let inv = 1.0 / (sum_sq * inv_n + 1e-6).sqrt();
+        for (xv, &wv) in sl.iter_mut().zip(norm_w.iter()) {
+            *xv *= inv * wv;
+        }
     }
 }
 
@@ -709,7 +768,6 @@ impl NeuralTranslit {
         let mut proj = vec![0.0f32; d];
         let mut ff_h = vec![0.0f32; self.d_ff];
         let mut ff_g = vec![0.0f32; self.d_ff];
-        let mut head_tmp = vec![0.0f32; hd];
         let mut attn_w = vec![0.0f32; ts];
 
         for layer in &self.enc_layers {
@@ -724,8 +782,8 @@ impl NeuralTranslit {
                 layer.wk.matvec(nx, &mut k[t * d..(t + 1) * d]);
                 layer.wv.matvec(nx, &mut v[t * d..(t + 1) * d]);
                 if let (Some(qn), Some(kn)) = (layer.q_norm.as_deref(), layer.k_norm.as_deref()) {
-                    apply_qk_norm(&mut q[t * d..(t + 1) * d], nh, hd, qn, &mut head_tmp);
-                    apply_qk_norm(&mut k[t * d..(t + 1) * d], nh, hd, kn, &mut head_tmp);
+                    apply_qk_norm(&mut q[t * d..(t + 1) * d], nh, hd, qn);
+                    apply_qk_norm(&mut k[t * d..(t + 1) * d], nh, hd, kn);
                 }
                 if self.use_rope {
                     apply_rope(
@@ -816,7 +874,7 @@ impl NeuralTranslit {
                 let m = &norm_x[t * d..(t + 1) * d];
                 layer.cwk.matvec(m, &mut ck[t * d..(t + 1) * d]);
                 if let Some(ckn) = layer.ck_norm.as_deref() {
-                    apply_qk_norm(&mut ck[t * d..(t + 1) * d], nh, hd, ckn, &mut head_tmp);
+                    apply_qk_norm(&mut ck[t * d..(t + 1) * d], nh, hd, ckn);
                 }
                 layer.cwv.matvec(m, &mut cv[t * d..(t + 1) * d]);
             }
@@ -865,8 +923,8 @@ impl NeuralTranslit {
             layer.swk.matvec(&sc.ny, &mut sc.k_new);
             layer.swv.matvec(&sc.ny, &mut sc.v_new);
             if let (Some(qn), Some(kn)) = (layer.sq_norm.as_deref(), layer.sk_norm.as_deref()) {
-                apply_qk_norm(&mut sc.q, nh, hd, qn, &mut sc.head_tmp);
-                apply_qk_norm(&mut sc.k_new, nh, hd, kn, &mut sc.head_tmp);
+                apply_qk_norm(&mut sc.q, nh, hd, qn);
+                apply_qk_norm(&mut sc.k_new, nh, hd, kn);
             }
             if self.use_rope {
                 apply_rope(&mut sc.q, nh, hd, step, &self.rope_cos, &self.rope_sin);
@@ -905,7 +963,7 @@ impl NeuralTranslit {
             rmsnorm(&sc.y, &layer.ln2, &mut sc.ny);
             layer.cwq.matvec(&sc.ny, &mut sc.q);
             if let Some(cqn) = layer.cq_norm.as_deref() {
-                apply_qk_norm(&mut sc.q, nh, hd, cqn, &mut sc.head_tmp);
+                apply_qk_norm(&mut sc.q, nh, hd, cqn);
             }
             let ck_enc = &enc.cross_k[li];
             let cv_enc = &enc.cross_v[li];
@@ -981,7 +1039,7 @@ impl NeuralTranslit {
         let max_steps = self.max_tgt.saturating_sub(1);
 
         let mut arena = KvArena::with_capacity(n_dec, self.d_model, beam * max_steps + 2);
-        let mut sc = DecScratch::new(self.d_model, self.head_dim, self.d_ff, enc.ts, self.max_tgt);
+        let mut sc = DecScratch::new(self.d_model, self.d_ff, enc.ts, self.max_tgt);
         let mut chain = Vec::with_capacity(self.max_tgt);
         let mut log_probs = vec![0.0f32; self.tgt_vocab];
 
@@ -1038,6 +1096,9 @@ impl NeuralTranslit {
             }
         }
 
+        // Prefer EOS-terminated hypotheses; fall back to unfinished only if needed.
+        active.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
+
         let mut out = Vec::with_capacity(top_k);
         for (nid, score, _) in active.into_iter().take(top_k) {
             arena.collect_chain(nid, &mut chain);
@@ -1070,18 +1131,20 @@ impl NeuralTranslit {
 
         for (idx, &cand) in candidates.iter().enumerate() {
             let mut ids = Vec::with_capacity(cand.len().min(max_chars));
-            let mut oov = false;
+            let mut invalid = false;
             for ch in cand.chars() {
                 if ids.len() >= max_chars {
+                    // Reject over-long candidates instead of silently skipping P(EOS).
+                    invalid = true;
                     break;
                 }
                 let Some(&tid) = self.tgt_stoi.get(&ch) else {
-                    oov = true;
+                    invalid = true;
                     break;
                 };
                 ids.push(tid);
             }
-            if !oov {
+            if !invalid {
                 order.push((idx, ids));
             }
         }
@@ -1092,14 +1155,14 @@ impl NeuralTranslit {
         order.sort_by(|a, b| a.1.cmp(&b.1));
 
         let n_dec = self.dec_layers.len();
-        let mut sc = DecScratch::new(self.d_model, self.head_dim, self.d_ff, enc.ts, self.max_tgt);
+        let v = self.tgt_vocab;
+        let mut sc = DecScratch::new(self.d_model, self.d_ff, enc.ts, self.max_tgt);
         let mut chain = Vec::with_capacity(self.max_tgt);
         let mut arena = KvArena::with_capacity(n_dec, self.d_model, self.max_tgt + 2);
-        // `lp_stack[d]` holds log P(next | prefix of length d), and `prefix_toks[d-1]`
-        // is the token that led into depth `d`.
-        let mut lp_stack: Vec<Vec<f32>> = vec![vec![0.0f32; self.tgt_vocab]; self.max_tgt];
+        // Single flat buffer: `lp_stack[d * v .. (d + 1) * v]` holds log P(next | prefix of len d).
+        let mut lp_stack: Vec<f32> = vec![0.0f32; self.max_tgt * v];
         let mut total_stack: Vec<f32> = vec![0.0f32; self.max_tgt];
-        let mut computed_depth = 0usize; // number of valid entries in `lp_stack`
+        let mut computed_depth = 0usize; // number of valid depth slots in `lp_stack`
         let mut prev_ids: &[usize] = &[];
 
         for &(orig_idx, ref ids) in &order {
@@ -1112,7 +1175,6 @@ impl NeuralTranslit {
 
             // Rewind KV arena to the deepest reusable prefix node.
             if lcp == 0 && computed_depth == 0 {
-                // First candidate: compute BOS step at depth 0.
                 let nid = arena.push_node(u32::MAX, BOS);
                 chain.push(nid);
                 self.step_arena(
@@ -1123,12 +1185,11 @@ impl NeuralTranslit {
                     BOS,
                     0,
                     &mut sc,
-                    &mut lp_stack[0],
+                    &mut lp_stack[0..v],
                 );
                 total_stack[0] = 0.0;
                 computed_depth = 1;
             } else {
-                // `arena` contains nodes 0..=lcp (root BOS plus first `lcp` tokens).
                 let keep = lcp + 1;
                 arena.truncate(keep);
                 chain.truncate(keep);
@@ -1138,7 +1199,7 @@ impl NeuralTranslit {
             let mut total = total_stack[lcp];
             for step in lcp..ids.len() {
                 let tid = ids[step];
-                total += lp_stack[step][tid];
+                total += lp_stack[step * v + tid];
                 let next_d = step + 1;
                 let needs_step = next_d < ids.len() || next_d + 1 < self.max_tgt;
                 if needs_step {
@@ -1153,14 +1214,14 @@ impl NeuralTranslit {
                         tid,
                         next_d,
                         &mut sc,
-                        &mut lp_stack[next_d],
+                        &mut lp_stack[next_d * v..(next_d + 1) * v],
                     );
                     total_stack[next_d] = total;
                     computed_depth = next_d + 1;
                 }
             }
             if ids.len() + 1 < self.max_tgt {
-                total += lp_stack[ids.len()][EOS];
+                total += lp_stack[ids.len() * v + EOS];
             }
             scores[orig_idx] = total;
             prev_ids = ids.as_slice();

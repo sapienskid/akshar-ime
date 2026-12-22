@@ -5,20 +5,28 @@ Strictly Nepali-Only Modern Character Transformer Trainer (AKNEUR02)
 Zero non-Nepali data, zero language tags, zero inference-time bloat.
 
 Architecture (modern 2024-2026 compact seq2seq):
-  - Asymmetric encoder-heavy depth (enc=4, dec=2, d=192, h=6, d_ff=512, ~2.98M params, ~2.9 MB INT8)
+  - Asymmetric encoder-heavy depth (default enc=4, dec=2, d=192, h=6, d_ff=512)
   - RoPE (Rotary Positional Embeddings, theta=1000.0) on encoder & decoder self-attention
-  - Per-head QK-Norm (RMSNorm on Q and K before RoPE/attention, Gemma-2 / Qwen3 style)
+  - Per-head QK-Norm (RMSNorm on Q and K before RoPE/attention)
   - SwiGLU FFN (silu(w_gate(x)) * w_up(x) -> w_down)
   - Pre-LN RMSNorm throughout
 
-Training techniques (zero inference overhead):
-  - Strictly Nepali Aksharantar `nep_train.json` (~2.4M pairs), leak-checked against valid/test NFC native words
-  - Phase 1 (full clean Nepali): FP16 Tensor Cores (BF16 on SM>=8), NEFTune embedding noise,
-    label smoothing 0.05, AdamW, cosine LR, EMA (decay=0.999)
-  - Phase 2 (lexicon-canonicalized Nepali using 700k Nepali corpus frequencies `nepali_freq.tsv.gz`):
-    resolves 17.18% conflicting Romans (AK-Freq > Wikidata > IndicCorp, ties broken by corpus freq),
-    R-Drop symmetric KL consistency regularization, EMA (0.999), higher AK-Freq/Wikidata upsampling
-  - Exports symmetric per-row INT8 weights to `AKNEUR02` binary matching `src/core/neural.rs`.
+Training fixes & improvements (audit-driven):
+  - Allows Nepali extended Devanagari (U+0970..=U+097F) and ZWJ/ZWNJ (U+200D/U+200C, eyelash-ra गर्‍यो)
+  - Priority-preserving deduplication (AK-Freq > Wikidata/AK-Uni > IndicCorp)
+  - Leak guard excludes BOTH eval native words AND eval Roman strings (no homograph poisoning)
+  - Warns explicitly if --freq-tsv is missing
+  - No destructive hard canonicalization: keeps multi-target Nepali homographs in Phase 2
+    while downweighting only unattested conflicting alternates (never lets zero-freq Wikidata
+    overwrite high-freq core Nepali words)
+  - Balanced upsampling (AK-Freq 10x, Wikidata 10x; no longer 2x skewed toward Wikidata)
+  - Discrete Nepali colloquial/typo Roman augmentation (ee/i, oo/u, v/w, ph/f, chh/ch, x, schwa drop)
+  - Excludes RMSNorm/QK-Norm/embeddings from AdamW weight decay
+  - Unpadded, non-PAD-masked NEFTune noise (alpha=2.0 default, matches small d_model)
+  - uint8 batch packing (8x less H2D PCIe traffic)
+  - Drops Phase 2 label_smoothing (0.01) for sharper, calibrated fusion log-probabilities
+  - Reports both valid exact-match accuracy and valid token NLL; selects best checkpoint cleanly
+  - Supports --direction {forward,backward} for strictly Nepali-only noisy-channel reranking!
 """
 import argparse
 import gzip
@@ -59,12 +67,11 @@ def build_rope_cache(max_len: int, head_dim: int, theta: float, device=None):
     assert head_dim % 2 == 0
     inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
     pos = torch.arange(max_len, dtype=torch.float32, device=device)
-    freqs = torch.outer(pos, inv_freq)  # (max_len, head_dim/2)
+    freqs = torch.outer(pos, inv_freq)
     return freqs.cos(), freqs.sin()
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x: (B, n_heads, T, head_dim), cos/sin: (T, head_dim/2)
     T = x.shape[2]
     half = x.shape[-1] // 2
     c = cos[:T].unsqueeze(0).unsqueeze(0).to(x.dtype)
@@ -172,7 +179,7 @@ class DecoderLayer(nn.Module):
 class ModernCharTransformer(nn.Module):
     def __init__(self, src_vocab, tgt_vocab, d_model=192, n_heads=6, d_ff=512,
                  enc_layers=4, dec_layers=2, max_src=36, max_tgt=28,
-                 rope_theta=1000.0, dropout=0.08, neftune_alpha=5.0):
+                 rope_theta=1000.0, dropout=0.08, neftune_alpha=2.0):
         super().__init__()
         self.cfg = (d_model, n_heads, d_ff, enc_layers, dec_layers, src_vocab, tgt_vocab, max_src, max_tgt)
         self.rope_theta = float(rope_theta)
@@ -204,16 +211,32 @@ class ModernCharTransformer(nn.Module):
             elif isinstance(m, (MultiHeadAttention, SwiGLU)):
                 m.dropout = p
 
-    def _apply_neftune(self, emb: torch.Tensor) -> torch.Tensor:
+    def param_groups(self, weight_decay: float = 0.01):
+        decay, no_decay = [], []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.ndim < 2 or "emb" in name or "norm" in name or "ln" in name:
+                no_decay.append(p)
+            else:
+                decay.append(p)
+        return [
+            {"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ]
+
+    def _apply_neftune(self, emb: torch.Tensor, src_valid: torch.Tensor) -> torch.Tensor:
         if self.training and self.neftune_alpha > 0.0:
-            # Uniform noise scaled by alpha / sqrt(L * D) (Jain et al., ICLR 2024)
-            mag = self.neftune_alpha / math.sqrt(emb.shape[1] * emb.shape[2])
-            emb = emb + torch.empty_like(emb).uniform_(-mag, mag)
+            # Per-row unpadded length, masked strictly to non-PAD positions.
+            lengths = src_valid.sum(dim=1, keepdim=True).clamp(min=1).float()
+            mag = (self.neftune_alpha / torch.sqrt(lengths * emb.shape[2])).unsqueeze(-1).to(emb.dtype)
+            noise = torch.empty_like(emb).uniform_(-1.0, 1.0) * mag
+            emb = emb + noise * src_valid.unsqueeze(-1).to(emb.dtype)
         return emb
 
     def encode(self, src):
-        x = self.emb_drop(self._apply_neftune(self.src_emb(src)))
         src_valid = src != PAD
+        x = self.emb_drop(self._apply_neftune(self.src_emb(src), src_valid))
         for layer in self.enc_layers:
             x = layer(x, self.cos_s, self.sin_s, src_valid)
         return self.enc_ln_f(x), src_valid
@@ -314,6 +337,11 @@ def export_int8(model: ModernCharTransformer, src_chars, tgt_chars, path: str):
     print(f"Exported AKNEUR02 INT8 model to {path} ({sz:.2f} MB)", flush=True)
 
 
+def is_valid_nepali_char(c: str) -> bool:
+    o = ord(c)
+    return (0x0900 <= o <= 0x0963) or (0x0970 <= o <= 0x097F) or o in (0x200C, 0x200D)
+
+
 def load_jsonl(path: str):
     rows = []
     with open(path, encoding="utf-8") as f:
@@ -331,6 +359,7 @@ def load_jsonl(path: str):
 def load_freq_map(path: str):
     fm = {}
     if not path or not os.path.exists(path):
+        print(f"WARNING: freq TSV not found at {path!r}; continuing without corpus frequencies.", flush=True)
         return fm
     opener = gzip.open if path.endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as f:
@@ -342,15 +371,15 @@ def load_freq_map(path: str):
     return fm
 
 
-def load_nepali_train(dl_dir: str, eval_native: set, max_src: int, max_tgt: int):
+def load_nepali_train(dl_dir: str, eval_native: set, eval_roman: set, max_src: int, max_tgt: int):
     os.makedirs(dl_dir, exist_ok=True)
     zp = os.path.join(dl_dir, "nep.zip")
     if not os.path.exists(zp) or os.path.getsize(zp) < 10_000:
         print(f"Downloading {NEP_URL} ...", flush=True)
         urllib.request.urlretrieve(NEP_URL, zp)
-    seen = set()
+    prio = {"AK-Freq": 3, "AK-Uni": 2, "Wikidata": 2, "IndicCorp": 1}
+    seen_idx = {}
     rows = []
-    src_counts = Counter()
     dropped_leak = dropped_bad = 0
     with zipfile.ZipFile(zp) as z:
         with z.open("nep_train.json") as bf:
@@ -368,44 +397,89 @@ def load_nepali_train(dl_dir: str, eval_native: set, max_src: int, max_tgt: int)
                 if not (ro.isascii() and ro.isalpha()):
                     dropped_bad += 1
                     continue
-                if not all(0x0900 <= ord(c) <= 0x0963 for c in dv):
+                if not all(is_valid_nepali_char(c) for c in dv):
                     dropped_bad += 1
                     continue
-                if dv in eval_native:
+                # Exclude BOTH eval native words and eval Romans (prevents homograph poisoning).
+                if dv in eval_native or ro in eval_roman:
                     dropped_leak += 1
                     continue
                 if not (0.5 <= len(ro) / max(len(dv), 1) <= 3.5):
                     dropped_bad += 1
                     continue
                 key = (ro, dv)
-                if key in seen:
+                if key in seen_idx:
+                    idx = seen_idx[key]
+                    if prio.get(src_tag, 0) > prio.get(rows[idx][2], 0):
+                        rows[idx] = (ro, dv, src_tag)
                     continue
-                seen.add(key)
+                seen_idx[key] = len(rows)
                 rows.append((ro, dv, src_tag))
-                src_counts[src_tag] += 1
+    src_counts = Counter(st for _, _, st in rows)
     print(f"[nep] total={len(rows):,} leak_drop={dropped_leak:,} bad_drop={dropped_bad:,} {dict(src_counts)}", flush=True)
     return rows
 
 
-def canonicalize_nepali(rows, freq_map):
-    prio = {"AK-Freq": 3, "Wikidata": 2, "AK-Uni": 2, "IndicCorp": 1}
-    best = {}
-    for ro, dv, st in rows:
-        key = (prio.get(st, 0), freq_map.get(dv, 0))
-        cur = best.get(ro)
-        if cur is None or key > cur[0]:
-            best[ro] = (key, (ro, dv, st))
-    return [v[1] for v in best.values()]
+def augment_roman(ro: str) -> str:
+    """Discrete Nepali colloquial/typo Roman augmentation (train-only)."""
+    if len(ro) <= 2:
+        return ro
+    r = random.random()
+    if r < 0.20 and "ee" in ro:
+        return ro.replace("ee", "i", 1)
+    if r < 0.35 and "oo" in ro:
+        return ro.replace("oo", "u", 1)
+    if r < 0.50 and "v" in ro:
+        return ro.replace("v", "w", 1)
+    if r < 0.65 and "w" in ro:
+        return ro.replace("w", "v", 1)
+    if r < 0.78 and "ph" in ro:
+        return ro.replace("ph", "f", 1)
+    if r < 0.88 and "chh" in ro:
+        return ro.replace("chh", "x" if random.random() < 0.35 else "ch", 1)
+    if r < 0.94 and "bh" in ro and ro.startswith("bh"):
+        return "v" + ro[2:]
+    if len(ro) >= 4 and ro.endswith("a") and ro[-2] not in "aeiou":
+        return ro[:-1]
+    return ro
 
 
-def encode_pairs(rows, src_stoi, tgt_stoi, ak_up=1, wiki_up=1, uni_up=1):
+def build_phase_pairs(rows, src_stoi, tgt_stoi, direction="forward", freq_map=None,
+                      ak_up=8, wiki_up=8, uni_up=4, aug_prob=0.0, soft_dedup=False):
+    """Build encoded (src_bytes, tgt_bytes) pairs. Never drops valid homographs."""
+    freq_map = freq_map or {}
+    by_rom_max_lvl = {}
+    if soft_dedup and freq_map:
+        for ro, dv, _ in rows:
+            lv = freq_map.get(dv, 0)
+            if lv > by_rom_max_lvl.get(ro, 0):
+                by_rom_max_lvl[ro] = lv
+
     out = []
     for ro, dv, st in rows:
-        s = bytes([src_stoi[c] for c in ro] + [EOS])
-        t = bytes([BOS] + [tgt_stoi[c] for c in dv] + [EOS])
+        if direction == "forward":
+            src_s, tgt_s = ro, dv
+        else:
+            src_s, tgt_s = dv, ro
+        if len(src_s) >= 35 or len(tgt_s) >= 27:
+            continue
+        if not all(c in src_stoi for c in src_s) or not all(c in tgt_stoi for c in tgt_s):
+            continue
+        s = bytes([src_stoi[c] for c in src_s] + [EOS])
+        t = bytes([BOS] + [tgt_stoi[c] for c in tgt_s] + [EOS])
         rep = ak_up if st == "AK-Freq" else (wiki_up if st == "Wikidata" else (uni_up if st == "AK-Uni" else 1))
+        if soft_dedup and st == "IndicCorp" and by_rom_max_lvl:
+            # Keep all homographs; give modest extra weight to corpus-attested Nepali standard forms.
+            lv = freq_map.get(dv, 0)
+            if lv > 0 and lv == by_rom_max_lvl.get(ro, 0) and random.random() < 0.25:
+                rep += 1
         for _ in range(rep):
             out.append((s, t))
+        if direction == "forward" and aug_prob > 0.0 and st in ("IndicCorp", "AK-Freq"):
+            if random.random() < aug_prob:
+                aro = augment_roman(ro)
+                if aro != ro and len(aro) < 35 and all(c in src_stoi for c in aro):
+                    out.append((bytes([src_stoi[c] for c in aro] + [EOS]), t))
     return out
 
 
@@ -441,7 +515,11 @@ def pack_batch(batch, src_buf, tin_buf, tout_buf, device):
     src, tin, tout = torch.from_numpy(src_np), torch.from_numpy(tin_np), torch.from_numpy(tout_np)
     if pin:
         src, tin, tout = src.pin_memory(), tin.pin_memory(), tout.pin_memory()
-    return src.to(device, non_blocking=pin), tin.to(device, non_blocking=pin), tout.to(device, non_blocking=pin)
+    return (
+        src.to(device, non_blocking=pin).long(),
+        tin.to(device, non_blocking=pin).long(),
+        tout.to(device, non_blocking=pin).long(),
+    )
 
 
 def rdrop_loss(logits1, logits2, tout, label_smoothing, alpha):
@@ -462,13 +540,50 @@ def rdrop_loss(logits1, logits2, tout, label_smoothing, alpha):
 
 
 @torch.no_grad()
-def greedy_eval(model: ModernCharTransformer, rows, src_stoi, tgt_itos, max_src, max_tgt, device, batch_size=512):
+def eval_nll(model: ModernCharTransformer, rows, src_stoi, tgt_stoi, max_src, max_tgt, device, direction="forward", batch_size=512):
+    model.eval()
+    loss_sum = tok_sum = 0.0
+    for start in range(0, len(rows), batch_size):
+        chunk = rows[start : start + batch_size]
+        s_list, t_list = [], []
+        for ro, dv, _ in chunk:
+            ss, ts = (ro, dv) if direction == "forward" else (dv, ro)
+            si = [src_stoi[c] for c in ss if c in src_stoi][: max_src - 1] + [EOS]
+            ti = [BOS] + [tgt_stoi[c] for c in ts if c in tgt_stoi][: max_tgt - 2] + [EOS]
+            s_list.append(si)
+            t_list.append(ti)
+        ms = max(len(x) for x in s_list)
+        mt = max(len(x) for x in t_list) - 1
+        src = torch.zeros((len(chunk), ms), dtype=torch.long, device=device)
+        tin = torch.zeros((len(chunk), mt), dtype=torch.long, device=device)
+        tout = torch.zeros((len(chunk), mt), dtype=torch.long, device=device)
+        for i, (si, ti) in enumerate(zip(s_list, t_list)):
+            src[i, : len(si)] = torch.tensor(si, dtype=torch.long, device=device)
+            tin[i, : len(ti) - 1] = torch.tensor(ti[:-1], dtype=torch.long, device=device)
+            tout[i, : len(ti) - 1] = torch.tensor(ti[1:], dtype=torch.long, device=device)
+        with torch.amp.autocast("cuda", enabled=False):
+            logits = model(src, tin)
+            nll = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tout.reshape(-1), ignore_index=PAD, reduction="sum")
+        loss_sum += nll.item()
+        tok_sum += (tout != PAD).sum().item()
+    return loss_sum / max(tok_sum, 1.0)
+
+
+@torch.no_grad()
+def greedy_eval(model: ModernCharTransformer, rows, src_stoi, tgt_itos, max_src, max_tgt, device, direction="forward", batch_size=512):
     model.eval()
     by_src = {}
     tot_ok = tot_n = 0
     for start in range(0, len(rows), batch_size):
         chunk = rows[start : start + batch_size]
-        src_ids = [[src_stoi[c] for c in rom if c in src_stoi][: max_src - 1] + [EOS] for rom, _, _ in chunk]
+        src_ids = []
+        golds = []
+        tags = []
+        for ro, dv, st in chunk:
+            ss, gd = (ro, dv) if direction == "forward" else (dv, ro)
+            src_ids.append([src_stoi[c] for c in ss if c in src_stoi][: max_src - 1] + [EOS])
+            golds.append(gd)
+            tags.append(st)
         ms = max(len(x) for x in src_ids)
         src = torch.zeros((len(chunk), ms), dtype=torch.long, device=device)
         for i, ids in enumerate(src_ids):
@@ -484,7 +599,7 @@ def greedy_eval(model: ModernCharTransformer, rows, src_stoi, tgt_itos, max_src,
                 done |= nxt == EOS
                 if done.all():
                     break
-        for (_, gold, src_tag), seq in zip(chunk, ys.cpu().tolist()):
+        for gold, src_tag, seq in zip(golds, tags, ys.cpu().tolist()):
             chars = []
             for t in seq[1:]:
                 if t in (EOS, PAD):
@@ -498,19 +613,23 @@ def greedy_eval(model: ModernCharTransformer, rows, src_stoi, tgt_itos, max_src,
     return tot_ok / max(tot_n, 1), {k: v[0] / max(v[1], 1) for k, v in sorted(by_src.items())}
 
 
-def run_eval_both(model, ema, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device):
-    raw_acc, raw_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
+def run_eval_both(model, ema, valid_rows, src_stoi, tgt_stoi, tgt_itos, max_src, max_tgt, device, direction):
+    r_acc, r_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device, direction)
+    r_nll = eval_nll(model, valid_rows, src_stoi, tgt_stoi, max_src, max_tgt, device, direction)
     backup = {k: v.clone() for k, v in model.state_dict().items()}
     ema.copy_to(model)
-    ema_acc, ema_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
-    if ema_acc >= raw_acc:
-        return "EMA", ema_acc, ema_src, True, backup
+    e_acc, e_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device, direction)
+    e_nll = eval_nll(model, valid_rows, src_stoi, tgt_stoi, max_src, max_tgt, device, direction)
+    # Selection metric balances accuracy and calibration (lower NLL).
+    if e_acc - 0.05 * e_nll >= r_acc - 0.05 * r_nll:
+        return "EMA", e_acc, e_nll, e_src, True, backup
     model.load_state_dict(backup)
-    return "RAW", raw_acc, raw_src, False, backup
+    return "RAW", r_acc, r_nll, r_src, False, backup
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--direction", choices=["forward", "backward"], default="forward")
     ap.add_argument("--valid", default="valid.jsonl")
     ap.add_argument("--test", default="test.jsonl")
     ap.add_argument("--freq-tsv", default="nepali_freq.tsv.gz")
@@ -521,14 +640,16 @@ def main():
     ap.add_argument("--enc-layers", type=int, default=4)
     ap.add_argument("--dec-layers", type=int, default=2)
     ap.add_argument("--rope-theta", type=float, default=1000.0)
-    ap.add_argument("--neftune-alpha", type=float, default=5.0)
+    ap.add_argument("--neftune-alpha", type=float, default=2.0)
+    ap.add_argument("--aug-prob", type=float, default=0.10)
     ap.add_argument("--phase1-epochs", type=int, default=6)
-    ap.add_argument("--phase2-epochs", type=int, default=6)
+    ap.add_argument("--phase2-epochs", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument("--p1-lr", type=float, default=2.0e-3)
-    ap.add_argument("--p2-lr", type=float, default=5.0e-4)
-    ap.add_argument("--rdrop-alpha", type=float, default=0.4)
-    ap.add_argument("--label-smoothing", type=float, default=0.05)
+    ap.add_argument("--p2-lr", type=float, default=4.0e-4)
+    ap.add_argument("--rdrop-alpha", type=float, default=0.3)
+    ap.add_argument("--p1-smoothing", type=float, default=0.05)
+    ap.add_argument("--p2-smoothing", type=float, default=0.01)
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--out", default="akshar_neural_modern.bin")
     ap.add_argument("--ckpt", default="akshar_neural_modern_best.pt")
@@ -540,33 +661,37 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
-    # T4 (SM 7.5) emulates bf16 slowly; use native bf16 only on Ampere+ (SM >= 8.0) and fp16 on T4.
     use_bf16 = use_amp and torch.cuda.get_device_capability(0)[0] >= 8
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    print(f"Device: {device} | AMP={use_amp} dtype={amp_dtype}", flush=True)
+    print(f"Direction: {args.direction} | Device: {device} | AMP={use_amp} dtype={amp_dtype}", flush=True)
     if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}", flush=True)
 
     valid_rows = load_jsonl(args.valid)
     test_rows = load_jsonl(args.test)
     eval_native = {dv for _, dv, _ in valid_rows} | {dv for _, dv, _ in test_rows}
+    eval_roman = {ro for ro, _, _ in valid_rows} | {ro for ro, _, _ in test_rows}
     freq_map = load_freq_map(args.freq_tsv)
 
-    max_src, max_tgt = 36, 28
-    nep_rows = load_nepali_train(args.dl_dir, eval_native, max_src, max_tgt)
-    nep_canon = canonicalize_nepali(nep_rows, freq_map)
-    print(f"Nepali conflict canonicalization: {len(nep_rows):,} -> {len(nep_canon):,} unique Romans", flush=True)
+    max_src, max_tgt = (36, 28) if args.direction == "forward" else (28, 36)
+    nep_rows = load_nepali_train(args.dl_dir, eval_native, eval_roman, max_src, max_tgt)
 
-    src_chars = sorted({c for ro, _, _ in nep_rows for c in ro})
-    tgt_chars = sorted({c for _, dv, _ in nep_rows for c in dv})
+    rom_chars = sorted({c for ro, _, _ in nep_rows for c in ro})
+    dev_chars = sorted({c for _, dv, _ in nep_rows for c in dv})
+    if args.direction == "forward":
+        src_chars, tgt_chars = rom_chars, dev_chars
+    else:
+        src_chars, tgt_chars = dev_chars, rom_chars
     src_stoi = {c: i + 3 for i, c in enumerate(src_chars)}
     tgt_stoi = {c: i + 3 for i, c in enumerate(tgt_chars)}
     tgt_itos = {i + 3: c for i, c in enumerate(tgt_chars)}
-    print(f"Vocab (strictly Nepali): src={len(src_chars)+3}, tgt={len(tgt_chars)+3}", flush=True)
+    print(f"Vocab (strictly Nepali, {args.direction}): src={len(src_chars)+3}, tgt={len(tgt_chars)+3}", flush=True)
 
-    p1_pairs = encode_pairs(nep_rows, src_stoi, tgt_stoi, ak_up=8, wiki_up=16, uni_up=4)
-    p2_pairs = encode_pairs(nep_canon, src_stoi, tgt_stoi, ak_up=12, wiki_up=24, uni_up=6)
-    print(f"Phase 1 (full clean Nepali): {len(p1_pairs):,} | Phase 2 (canonicalized Nepali): {len(p2_pairs):,}", flush=True)
+    p1_pairs = build_phase_pairs(nep_rows, src_stoi, tgt_stoi, args.direction, freq_map,
+                                 ak_up=8, wiki_up=8, uni_up=4, aug_prob=args.aug_prob, soft_dedup=False)
+    p2_pairs = build_phase_pairs(nep_rows, src_stoi, tgt_stoi, args.direction, freq_map,
+                                 ak_up=10, wiki_up=10, uni_up=5, aug_prob=args.aug_prob * 0.5, soft_dedup=True)
+    print(f"Phase 1: {len(p1_pairs):,} | Phase 2 (soft freq-weighted, all homographs kept): {len(p2_pairs):,}", flush=True)
 
     model = ModernCharTransformer(
         len(src_chars) + 3, len(tgt_chars) + 3,
@@ -574,19 +699,19 @@ def main():
         args.enc_layers, args.dec_layers,
         max_src, max_tgt, args.rope_theta, dropout=0.08, neftune_alpha=args.neftune_alpha,
     ).to(device)
-    print(f"ModernCharTransformer (RoPE+QKNorm+SwiGLU) params: {sum(p.numel() for p in model.parameters()):,}", flush=True)
+    print(f"ModernCharTransformer params: {sum(p.numel() for p in model.parameters()):,}", flush=True)
 
     ema = EMA(model, decay=args.ema_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
-    src_buf = np.zeros((args.batch_size, max_src), dtype=np.int64)
-    tin_buf = np.zeros((args.batch_size, max_tgt), dtype=np.int64)
-    tout_buf = np.zeros((args.batch_size, max_tgt), dtype=np.int64)
-    best_valid = -1.0
+    src_buf = np.zeros((args.batch_size, max_src), dtype=np.uint8)
+    tin_buf = np.zeros((args.batch_size, max_tgt), dtype=np.uint8)
+    tout_buf = np.zeros((args.batch_size, max_tgt), dtype=np.uint8)
+    best_score = -1e9
     best_meta = ""
 
-    # ---- PHASE 1: Full clean Nepali + NEFTune + EMA ----
-    print(f"\n=== PHASE 1: Full Clean Nepali + NEFTune({args.neftune_alpha}) + EMA ({args.phase1_epochs} epochs) ===", flush=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.p1_lr, betas=(0.9, 0.98), weight_decay=0.01)
+    # ---- PHASE 1 ----
+    print(f"\n=== PHASE 1 ({args.phase1_epochs} epochs, NEFTune={args.neftune_alpha}, aug={args.aug_prob}, ls={args.p1_smoothing}) ===", flush=True)
+    opt = torch.optim.AdamW(model.param_groups(0.01), lr=args.p1_lr, betas=(0.9, 0.98))
     steps_per_ep = math.ceil(len(p1_pairs) / args.batch_size)
     total_steps = steps_per_ep * args.phase1_epochs
     warmup = min(1200, max(100, total_steps // 12))
@@ -608,7 +733,7 @@ def main():
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 logits = model(src, tin)
                 loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tout.reshape(-1),
-                                       ignore_index=PAD, label_smoothing=args.label_smoothing)
+                                       ignore_index=PAD, label_smoothing=args.p1_smoothing)
             if use_amp and not use_bf16:
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -625,98 +750,106 @@ def main():
             if bi % 600 == 0:
                 print(f"  P1 ep {ep} step {bi}/{len(batches)} ({time.time()-et0:5.1f}s) loss={lsum/bi:.4f} lr={lr:.5f}", flush=True)
 
-        tag, vacc, vsrc, used_ema, backup = run_eval_both(model, ema, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
+        tag, vacc, vnll, vsrc, used_ema, backup = run_eval_both(
+            model, ema, valid_rows, src_stoi, tgt_stoi, tgt_itos, max_src, max_tgt, device, args.direction
+        )
+        score = vacc - 0.05 * vnll
         sstr = " ".join(f"{k}:{100*v:.2f}%" for k, v in vsrc.items())
         mark = ""
-        if vacc > best_valid:
-            best_valid = vacc
+        if score > best_score:
+            best_score = score
             best_meta = f"P1-ep{ep}-{tag}"
             torch.save({"model": model.state_dict(), "src_chars": src_chars, "tgt_chars": tgt_chars, "cfg": model.cfg, "rope_theta": model.rope_theta}, args.ckpt)
             export_int8(model, src_chars, tgt_chars, args.out)
             mark = " <- BEST"
         if used_ema:
             model.load_state_dict(backup)
-        print(f"P1 Ep {ep:2d}/{args.phase1_epochs} ({time.time()-et0:5.1f}s) loss={lsum/len(batches):.4f} valid={100*vacc:.2f}%({tag}) [{sstr}]{mark}", flush=True)
+        print(f"P1 Ep {ep:2d}/{args.phase1_epochs} ({time.time()-et0:5.1f}s) loss={lsum/len(batches):.4f} valid={100*vacc:.2f}% nll={vnll:.4f}({tag}) [{sstr}]{mark}", flush=True)
 
-    ck = torch.load(args.ckpt, map_location=device, weights_only=False)
-    model.load_state_dict(ck["model"])
-    model.neftune_alpha = 0.0
-    model.set_dropout(0.10)
-    ema = EMA(model, decay=args.ema_decay)
+    # ---- PHASE 2: Calibrated soft-weighted Nepali + R-Drop + low label smoothing ----
+    if args.phase2_epochs > 0:
+        ck = torch.load(args.ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        model.neftune_alpha = 0.0
+        model.set_dropout(0.10)
+        ema = EMA(model, decay=args.ema_decay)
+        p2_bs = max(256, args.batch_size // 2)
+        print(f"\n=== PHASE 2 ({args.phase2_epochs} epochs, bs={p2_bs}, R-Drop={args.rdrop_alpha}, ls={args.p2_smoothing}) ===", flush=True)
+        opt = torch.optim.AdamW(model.param_groups(0.01), lr=args.p2_lr, betas=(0.9, 0.98))
+        steps_per_ep = math.ceil(len(p2_pairs) / p2_bs)
+        total_steps = steps_per_ep * args.phase2_epochs
+        warmup = min(800, max(50, total_steps // 15))
+        step = 0
+        s2_src = np.zeros((p2_bs, max_src), dtype=np.uint8)
+        s2_tin = np.zeros((p2_bs, max_tgt), dtype=np.uint8)
+        s2_tout = np.zeros((p2_bs, max_tgt), dtype=np.uint8)
 
-    # ---- PHASE 2: Lexicon-canonicalized Nepali + R-Drop + EMA ----
-    p2_bs = max(256, args.batch_size // 2)
-    print(f"\n=== PHASE 2: Canonicalized Nepali + R-Drop(a={args.rdrop_alpha}) + EMA ({args.phase2_epochs} epochs, bs={p2_bs}) ===", flush=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.p2_lr, betas=(0.9, 0.98), weight_decay=0.01)
-    steps_per_ep = math.ceil(len(p2_pairs) / p2_bs)
-    total_steps = steps_per_ep * args.phase2_epochs
-    warmup = min(800, max(50, total_steps // 15))
-    step = 0
-    s2_src = np.zeros((p2_bs, max_src), dtype=np.int64)
-    s2_tin = np.zeros((p2_bs, max_tgt), dtype=np.int64)
-    s2_tout = np.zeros((p2_bs, max_tgt), dtype=np.int64)
+        for ep in range(1, args.phase2_epochs + 1):
+            et0 = time.time()
+            model.train()
+            batches = make_batches(p2_pairs, p2_bs)
+            lsum = 0.0
+            for bi, batch in enumerate(batches, 1):
+                lr = (args.p2_lr * (step + 1) / warmup) if step < warmup else args.p2_lr * (
+                    0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min((step - warmup) / max(total_steps - warmup, 1), 1.0)))
+                )
+                for pg in opt.param_groups:
+                    pg["lr"] = lr
+                src, tin, tout = pack_batch(batch, s2_src, s2_tin, s2_tout, device)
+                opt.zero_grad(set_to_none=True)
+                if args.rdrop_alpha > 0.0:
+                    src2 = torch.cat([src, src], dim=0)
+                    tin2 = torch.cat([tin, tin], dim=0)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        out2 = model(src2, tin2)
+                        l1, l2 = out2.chunk(2, dim=0)
+                    loss = rdrop_loss(l1, l2, tout, args.p2_smoothing, args.rdrop_alpha)
+                else:
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        logits = model(src, tin)
+                        loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tout.reshape(-1),
+                                               ignore_index=PAD, label_smoothing=args.p2_smoothing)
+                if use_amp and not use_bf16:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    opt.step()
+                ema.update(model)
+                lsum += loss.item()
+                step += 1
+                if bi % 1000 == 0:
+                    print(f"  P2 ep {ep} step {bi}/{len(batches)} ({time.time()-et0:5.1f}s) loss={lsum/bi:.4f} lr={lr:.5f}", flush=True)
 
-    for ep in range(1, args.phase2_epochs + 1):
-        et0 = time.time()
-        model.train()
-        batches = make_batches(p2_pairs, p2_bs)
-        lsum = 0.0
-        for bi, batch in enumerate(batches, 1):
-            lr = (args.p2_lr * (step + 1) / warmup) if step < warmup else args.p2_lr * (
-                0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min((step - warmup) / max(total_steps - warmup, 1), 1.0)))
+            tag, vacc, vnll, vsrc, used_ema, backup = run_eval_both(
+                model, ema, valid_rows, src_stoi, tgt_stoi, tgt_itos, max_src, max_tgt, device, args.direction
             )
-            for pg in opt.param_groups:
-                pg["lr"] = lr
-            src, tin, tout = pack_batch(batch, s2_src, s2_tin, s2_tout, device)
-            opt.zero_grad(set_to_none=True)
-            if args.rdrop_alpha > 0.0:
-                src2 = torch.cat([src, src], dim=0)
-                tin2 = torch.cat([tin, tin], dim=0)
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    out2 = model(src2, tin2)
-                    l1, l2 = out2.chunk(2, dim=0)
-                loss = rdrop_loss(l1, l2, tout, args.label_smoothing, args.rdrop_alpha)
-            else:
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = model(src, tin)
-                    loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tout.reshape(-1),
-                                           ignore_index=PAD, label_smoothing=args.label_smoothing)
-            if use_amp and not use_bf16:
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(opt)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-            ema.update(model)
-            lsum += loss.item()
-            step += 1
-            if bi % 1000 == 0:
-                print(f"  P2 ep {ep} step {bi}/{len(batches)} ({time.time()-et0:5.1f}s) loss={lsum/bi:.4f} lr={lr:.5f}", flush=True)
-
-        tag, vacc, vsrc, used_ema, backup = run_eval_both(model, ema, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
-        sstr = " ".join(f"{k}:{100*v:.2f}%" for k, v in vsrc.items())
-        mark = ""
-        if vacc > best_valid:
-            best_valid = vacc
-            best_meta = f"P2-ep{ep}-{tag}"
-            torch.save({"model": model.state_dict(), "src_chars": src_chars, "tgt_chars": tgt_chars, "cfg": model.cfg, "rope_theta": model.rope_theta}, args.ckpt)
-            export_int8(model, src_chars, tgt_chars, args.out)
-            mark = " <- BEST"
-        if used_ema:
-            model.load_state_dict(backup)
-        print(f"P2 Ep {ep:2d}/{args.phase2_epochs} ({time.time()-et0:5.1f}s) loss={lsum/len(batches):.4f} valid={100*vacc:.2f}%({tag}) [{sstr}]{mark}", flush=True)
+            score = vacc - 0.05 * vnll
+            sstr = " ".join(f"{k}:{100*v:.2f}%" for k, v in vsrc.items())
+            mark = ""
+            if score > best_score:
+                best_score = score
+                best_meta = f"P2-ep{ep}-{tag}"
+                torch.save({"model": model.state_dict(), "src_chars": src_chars, "tgt_chars": tgt_chars, "cfg": model.cfg, "rope_theta": model.rope_theta}, args.ckpt)
+                export_int8(model, src_chars, tgt_chars, args.out)
+                mark = " <- BEST"
+            if used_ema:
+                model.load_state_dict(backup)
+            print(f"P2 Ep {ep:2d}/{args.phase2_epochs} ({time.time()-et0:5.1f}s) loss={lsum/len(batches):.4f} valid={100*vacc:.2f}% nll={vnll:.4f}({tag}) [{sstr}]{mark}", flush=True)
 
     ck = torch.load(args.ckpt, map_location=device, weights_only=False)
     model.load_state_dict(ck["model"])
-    v_acc, v_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
-    t_acc, t_src = greedy_eval(model, test_rows, src_stoi, tgt_itos, max_src, max_tgt, device)
-    print(f"\n=== BEST ({best_meta}) ===")
-    print(f"VALID (greedy): {100*v_acc:.2f}% | " + " ".join(f"{k}:{100*v:.2f}%" for k, v in v_src.items()), flush=True)
-    print(f"TEST  (greedy): {100*t_acc:.2f}% | " + " ".join(f"{k}:{100*v:.2f}%" for k, v in t_src.items()), flush=True)
+    v_acc, v_src = greedy_eval(model, valid_rows, src_stoi, tgt_itos, max_src, max_tgt, device, args.direction)
+    v_nll = eval_nll(model, valid_rows, src_stoi, tgt_stoi, max_src, max_tgt, device, args.direction)
+    t_acc, t_src = greedy_eval(model, test_rows, src_stoi, tgt_itos, max_src, max_tgt, device, args.direction)
+    t_nll = eval_nll(model, test_rows, src_stoi, tgt_stoi, max_src, max_tgt, device, args.direction)
+    print(f"\n=== BEST ({best_meta}, {args.direction}) ===")
+    print(f"VALID: {100*v_acc:.2f}% nll={v_nll:.4f} | " + " ".join(f"{k}:{100*v:.2f}%" for k, v in v_src.items()), flush=True)
+    print(f"TEST : {100*t_acc:.2f}% nll={t_nll:.4f} | " + " ".join(f"{k}:{100*v:.2f}%" for k, v in t_src.items()), flush=True)
 
 
 if __name__ == "__main__":
